@@ -59,9 +59,10 @@ int wmain(int argc, wchar_t **argv) {
         if (argc == 2 && std::wstring_view(argv[1]) == L"--live-providers") {
             const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             loadbar::SessionPeaks peaks;
-            loadbar::DiskInventory disks;
+            loadbar::DeviceInventory devices;
             loadbar::CpuSamples processors;
-            loadbar::Collector collector(peaks, disks, processors);
+            loadbar::TemperatureCadence cadence;
+            loadbar::Collector collector(devices, processors, cadence);
             collector.configure({});
             const auto &catalog = collector.catalog();
             std::cout << "Discovery: logical processors=" << catalog.processors.size()
@@ -78,7 +79,10 @@ int wmain(int argc, wchar_t **argv) {
                 previous = *metric.session_peak;
             };
             for (int iteration = 0; iteration < 5; ++iteration) {
-                const auto snapshot = collector.sample(loadbar::Clock::now());
+                const auto now = loadbar::Clock::now();
+                auto snapshot = collector.sample_counters(now);
+                collector.sample_temperatures(snapshot);
+                peaks.observe(snapshot);
                 std::size_t valid{};
                 for (const auto &cpu : snapshot.processors) {
                     if (cpu.utilization.status == loadbar::Status::valid) {

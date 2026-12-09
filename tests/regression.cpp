@@ -70,18 +70,19 @@ void arithmetic() {
           "Already expired metrics do not cause periodic repaints");
     auto observation = start;
     std::uint64_t octets{};
+    const InterfaceBinding binding{42, {1, 0, 0, {}}};
     NetworkProvider network(
         [&](std::uint64_t) -> Result<InterfaceCounters> {
             observation += std::chrono::seconds(1);
             octets += 200;
-            return InterfaceCounters{octets, octets / 2, true};
+            return InterfaceCounters{octets, octets / 2, binding.guid, true};
         },
         [&] { return observation; });
-    const auto first_network = network.sample(42);
+    const auto first_network = network.sample(binding);
     check(first_network && (*first_network)[0].status == Status::warming_up,
           "First fake network read primes");
     observation += std::chrono::seconds(1); // A preceding provider delays this observation.
-    const auto second_network = network.sample(42);
+    const auto second_network = network.sample(binding);
     check(second_network && (*second_network)[0].value == 100 && (*second_network)[1].value == 50 &&
               (*second_network)[0].timestamp == start + std::chrono::seconds(3),
           "NIC rates use completed read timestamps including preceding-provider delay");
@@ -119,7 +120,7 @@ void arithmetic() {
 void settings() {
     using namespace loadbar;
     Settings value;
-    value.monitor_id = L"display\\path\"quoted";
+    value.monitor = {L"display\\path\"quoted", L"Windows-opaque-Ω"};
     value.gpu_id = L"disk Ω";
     value.edge = Edge::left;
     value.thickness = 96;
@@ -139,17 +140,36 @@ void settings() {
     value.gpu_id = L"disk\n";
     check(!valid_settings(value), "No controls in identity");
     value.gpu_id.clear();
+    const std::wstring schema13 =
+        L"Loadbar 13 3 60 1000 \"legacy-path\" \"gpu\" \"nic\" 2 0 1 0 1 \"disk\" 1 0 1 0 1 0";
+    const auto legacy = decode_settings(schema13);
+    check(legacy && legacy->monitor == MonitorIdentity{L"legacy-path", L""} &&
+              legacy->thickness == 60 && legacy->alignment == Alignment::end &&
+              legacy->cpu_squares && !legacy->gpu_visible && !legacy->show_tooltips &&
+              !legacy->always_show_readout && legacy->hidden_disks == HiddenDiskIds{L"disk"},
+          "Schema thirteen retains the saved monitor path and all other preferences");
+    check(legacy && decode_settings(encode_settings(*legacy)) == legacy,
+          "Path-only selections round trip in schema fourteen");
+    auto schema14 = schema13;
+    schema14.replace(8, 2, L"14");
+    for (const auto *tail : {L"", L" id", L" \"id", L" \"id\" extra", L" \"bad\nID\""}) {
+        check(!decode_settings(schema14 + tail), "Reject malformed stable monitor identity");
+    }
+    check(!decode_settings(schema14 + L" \"" + std::wstring(1025, L'x') + L"\""),
+          "Bound stable monitor ID length");
+    value.monitor.path.clear();
+    check(!valid_settings(value), "Stable monitor ID requires the interface path");
     check(!decode_settings(L"Loadbar 3 0 40 1000 10000 10000 0 10000 \"\" \"\" \"\" 0 0 0 0 0"),
           "Malformed legacy ceiling is rejected before migration");
 }
 void geometry() {
     using namespace loadbar;
-    const std::vector<Monitor> displays{{L"primary", L"", {0, 0, 1920, 1080}, 96, true},
-                                        {L"", L"", {-1080, 0, 0, 1920}, 144, false}};
-    const auto automatic = select_monitor(displays, L"");
+    const std::vector<Monitor> displays{{{L"primary", L""}, L"", {0, 0, 1920, 1080}, 96, true},
+                                        {{}, L"", {-1080, 0, 0, 1920}, 144, false}};
+    const auto automatic = select_monitor(displays, {});
     check(automatic && automatic->index == 0 && !automatic->fallback,
           "Automatic placement never matches an unresolved secondary identity");
-    const auto missing = select_monitor(displays, L"missing");
+    const auto missing = select_monitor(displays, {L"missing", L""});
     check(missing && missing->index == 0 && missing->fallback,
           "Missing monitor falls back to primary");
     check(fit_window({100, 100, 1700, 1620}, {0, 0, 3840, 2160}) == Rect{100, 100, 1700, 1620},
@@ -228,6 +248,50 @@ void geometry() {
         check(!bar.position(monitor, Edge::top, 100), "Reject invalid returned geometry");
     }
     check(invalid.removals == 1, "Invalid geometry cleanup");
+}
+void monitor_identity() {
+    using namespace loadbar;
+    const Monitor primary{{L"center", L"center-id"}, L"Primary", {0, 0, 1920, 1080}, 96, true};
+    const Monitor left{{L"left-path", L"left-id"}, L"Same panel", {-1080, 0, 0, 1920}, 144, false};
+    Monitor right{{L"right-path", L"right-id"}, L"Same panel", {1920, 0, 3000, 1920}, 144, false};
+    const MonitorIdentity saved = right.identity;
+    check(matches_display_source(left.bounds, {-1080, 0, 840, 1080}, true) &&
+              matches_display_source(right.bounds, {1920, 0, 3840, 1080}, true) &&
+              matches_display_source(primary.bounds, primary.bounds, false) &&
+              matches_display_source(right.bounds, right.bounds, true) &&
+              !matches_display_source(right.bounds, {1920, 0, 3840, 1080}, false) &&
+              !matches_display_source(left.bounds, {1920, 0, 3840, 1080}, true) &&
+              !matches_display_source({}, {}, false),
+          "Join portrait CCD sources to GDI by origin and rotated dimensions");
+    check(match_monitor(std::array{left, right, primary}, saved) == 1 &&
+              match_monitor(std::array{primary, right, left}, {L"RIGHT-PATH", L""}) == 1 &&
+              match_monitor(std::array{right, left, primary}, saved) == 0,
+          "Same model and reordered sources preserve the distinct selected display");
+    check(!select_monitor(std::array{left}, saved),
+          "Do not replace an unresolved preference with an arbitrary non-primary monitor");
+    right.identity.path = L"new-path";
+    check(match_monitor(std::array{left, primary, right}, saved) == 2,
+          "A unique stable monitor ID bridges interface path changes");
+    right.identity = {L"right-path", L"other-id"};
+    check(!match_monitor(std::array{primary, right}, saved),
+          "Conflicting stable ID prevents fallback to a reused path");
+    right.identity.stable_id.clear();
+    check(match_monitor(std::array{right, primary}, saved) == 0,
+          "Use unique path if current stable ID is unavailable");
+    auto duplicate = left;
+    duplicate.identity.path = L"RIGHT-PATH";
+    check(!match_monitor(std::array{right, duplicate, primary}, saved),
+          "Duplicate case-insensitive paths are ambiguous");
+    right.identity = saved;
+    duplicate.identity = {L"second-path", saved.stable_id};
+    const auto ambiguous = select_monitor(std::array{right, duplicate, primary}, saved);
+    check(ambiguous && ambiguous->fallback && ambiguous->index == 2,
+          "Duplicate stable IDs fail closed even when a path matches");
+    check(utf16("Loadbar") == L"Loadbar" && utf16({}).empty() &&
+              utf16("temperature \xc2\xb0"
+                    "C") == L"temperature °C" &&
+              utf16("\xc0\xaf") == L"Invalid UTF-8",
+          "Bounded UTF-8 conversion covers empty, ASCII, Unicode and malformed text");
 }
 void processors_and_gpu() {
     using namespace loadbar;
@@ -399,6 +463,12 @@ void layout_and_selection() {
     check(select_device({a, b}, L"b") == b, "Explicit persistent selection");
     check(!select_device({a}, L"b"), "Disappearing device never silently switches");
     check(!select_device({a, a}, L"a"), "Colliding identity requires resolution");
+    b.id = a.id;
+    b.preferred = false;
+    check(!select_device({a, b}, L""),
+          "A preferred device cannot share its identity with a nonpreferred peer");
+    a.id.clear();
+    check(!select_device({a}, L""), "An empty identity cannot be selected automatically");
     struct FakeProvider {
         int value{};
         int sample() {
@@ -432,6 +502,7 @@ void run_regressions() {
     arithmetic();
     settings();
     geometry();
+    monitor_identity();
     processors_and_gpu();
     layout_and_selection();
     std::cout << "Regression groups passed: arithmetic/status, settings, geometry/lifecycle, "

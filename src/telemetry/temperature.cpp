@@ -17,9 +17,7 @@ namespace loadbar {
 namespace {
 TemperatureReading missing(Clock::time_point now, std::wstring text,
                            Status status = Status::unavailable) {
-    TemperatureReading result;
-    result.metric = {0, status, Unit::celsius, now, {}, std::move(text)};
-    return result;
+    return {{0, status, Unit::celsius, now, {}, std::move(text)}};
 }
 TemperatureReading failed(Clock::time_point now, std::wstring_view operation, DWORD code) {
     return missing(now, error_text({std::wstring(operation), code}),
@@ -36,6 +34,7 @@ struct DiskRequest {
     std::array<std::byte, 4096> buffer{};
     bool enabled{}, pending{}, cancelled{};
     Clock::time_point next{}, started{};
+    std::optional<Clock::time_point> last_attempt;
     unsigned failures{};
     TemperatureReading reading;
     ~DiskRequest() {
@@ -72,12 +71,13 @@ struct DiskRequest {
         }
         next = now + std::chrono::milliseconds(std::max(interval, (1U << failures) * 1000U));
     }
-    void sample(Clock::time_point now, unsigned interval) {
+    void sample(const TemperatureClock &clock, unsigned interval,
+                std::optional<Clock::time_point> &latest_drive_attempt) {
         if (pending) {
             DWORD bytes{};
             if (io.complete_disk(handle.get(), &overlap, &bytes, FALSE)) {
                 if (enabled && !cancelled) {
-                    finish(now, bytes, ERROR_SUCCESS, interval);
+                    finish(clock(), bytes, ERROR_SUCCESS, interval);
                 } else {
                     pending = false;
                 }
@@ -85,14 +85,18 @@ struct DiskRequest {
                 const auto error = GetLastError();
                 if (error != ERROR_IO_INCOMPLETE) {
                     if (enabled && !cancelled) {
-                        finish(now, 0, error, interval);
+                        finish(clock(), 0, error, interval);
                     } else {
                         pending = false;
                     }
-                } else if (!cancelled && now - started >= std::chrono::seconds(2)) {
-                    cancel();
-                    reading = failed(now, L"Drive temperature request timed out", ERROR_TIMEOUT);
-                    next = now + std::chrono::seconds(30);
+                } else if (!cancelled) {
+                    const auto now = clock();
+                    if (now - started >= std::chrono::seconds(2)) {
+                        cancel();
+                        reading =
+                            failed(now, L"Drive temperature request timed out", ERROR_TIMEOUT);
+                        next = now + std::chrono::seconds(30);
+                    }
                 }
             }
             if (!pending && cancelled) {
@@ -108,33 +112,53 @@ struct DiskRequest {
             event.reset();
             return;
         }
-        if (now < next) {
+        const auto now = clock();
+        if (now < next ||
+            (last_attempt && now - *last_attempt < std::chrono::milliseconds(interval))) {
             return;
         }
         next = now + std::chrono::seconds(30);
         if (!handle) {
             handle.reset(io.open_disk(device));
             if (!handle) {
-                reading = failed(now, L"Open drive temperature interface", GetLastError());
+                const auto code = GetLastError();
+                const auto failed_at = clock();
+                last_attempt = latest_drive_attempt = failed_at;
+                next = failed_at + std::chrono::seconds(30);
+                reading = failed(failed_at, L"Open drive temperature interface", code);
                 return;
             }
             event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
             if (!event) {
-                reading = failed(now, L"Create drive temperature event", GetLastError());
+                const auto code = GetLastError();
+                const auto failed_at = clock();
+                last_attempt = latest_drive_attempt = failed_at;
+                next = failed_at + std::chrono::seconds(30);
+                reading = failed(failed_at, L"Create drive temperature event", code);
                 handle.reset();
                 return;
             }
         }
         BOOL awake{};
-        if (!io.power_state(handle.get(), &awake)) {
-            reading = failed(now, L"Check drive power state", GetLastError());
+        const bool power_known = io.power_state(handle.get(), &awake) != FALSE;
+        const auto power_error = power_known ? ERROR_SUCCESS : GetLastError();
+        const auto skip_attempt = [&] {
+            const auto observed = clock();
+            last_attempt = latest_drive_attempt = observed;
+            return observed;
+        };
+        if (!power_known) {
+            const auto after_power = skip_attempt();
+            next = after_power + std::chrono::seconds(30);
+            reading = failed(after_power, L"Check drive power state", power_error);
             handle.reset();
             event.reset();
             return;
         }
         if (!awake) {
-            reading = missing(now, L"Drive is sleeping; temperature query skipped");
-            next = now + std::chrono::milliseconds(interval);
+            const auto after_power = skip_attempt();
+            reading = missing(after_power, L"Drive is sleeping; temperature query skipped");
+            next = after_power + std::chrono::milliseconds(interval);
             return;
         }
         overlap = {};
@@ -142,18 +166,16 @@ struct DiskRequest {
         ResetEvent(event.get());
         cancelled = false;
         DWORD bytes{};
-        started = now;
-        if (io.query_disk(handle.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &bytes,
-                          &overlap)) {
-            finish(now, bytes, ERROR_SUCCESS, interval);
+        last_attempt = latest_drive_attempt = started = clock();
+        const bool complete =
+            io.query_disk(handle.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &bytes,
+                          &overlap) != FALSE;
+        const auto error = complete ? ERROR_SUCCESS : GetLastError();
+        if (error == ERROR_IO_PENDING) {
+            pending = true;
+            reading = missing(started, L"Drive temperature request pending", Status::warming_up);
         } else {
-            const auto error = GetLastError();
-            if (error == ERROR_IO_PENDING) {
-                pending = true;
-                reading = missing(now, L"Drive temperature request pending", Status::warming_up);
-            } else {
-                finish(now, 0, error, interval);
-            }
+            finish(clock(), bytes, error, interval);
         }
     }
 };
@@ -211,7 +233,8 @@ TemperatureReading parse_storage_temperature(std::span<const std::byte> bytes,
 }
 struct TemperatureProviders::State {
     TemperatureIo io;
-    AsusTemperature cpu{io.cpu};
+    TemperatureCadence &cadence;
+    AsusTemperature cpu{cadence.cpu, io.cpu};
     VendorGpuTemperature vendor{};
     std::map<std::wstring, std::unique_ptr<DiskRequest>, std::less<>> disks;
     std::optional<Device> gpu;
@@ -224,14 +247,22 @@ struct TemperatureProviders::State {
     bool enabled{true};
     bool vendor_active{};
     unsigned gpu_failures{};
-    void sample_gpu(Clock::time_point now) {
-        if (!gpu_enabled || !gpu || now < gpu_next) {
+    void sample_gpu(const TemperatureClock &clock) {
+        if (!gpu_enabled || !gpu) {
             return;
         }
+        const auto now = clock();
+        if (now < gpu_next ||
+            (cadence.gpu && now - *cadence.gpu < std::chrono::milliseconds(interval))) {
+            return;
+        }
+        cadence.gpu = now;
         // Also bound retries if an allocation/provider exception reaches the family boundary.
         gpu_next = now + std::chrono::seconds(30);
         const auto vendor_read = [&] {
-            return io.read_vendor_gpu ? io.read_vendor_gpu(*gpu, now) : vendor.sample(*gpu, now);
+            const auto observed = clock();
+            return io.read_vendor_gpu ? io.read_vendor_gpu(*gpu, observed)
+                                      : vendor.sample(*gpu, observed);
         };
         const bool was_vendor = vendor_active;
         if (was_vendor) {
@@ -243,7 +274,7 @@ struct TemperatureProviders::State {
             const auto previous = gpu_reading;
             if (was_vendor) {
                 vendor_active = false;
-                sample_windows_gpu(*gpu, now);
+                sample_windows_gpu(*gpu, clock());
             } else {
                 gpu_reading = vendor_read();
                 vendor_active = gpu_reading.metric.status == Status::valid;
@@ -256,17 +287,21 @@ struct TemperatureProviders::State {
                 }
             }
         }
+        // A poll can bind an adapter, read more than one node, and fall back to another
+        // provider. Time the next poll from completion of that whole sequence.
+        const auto completed_at = clock();
+        cadence.gpu = completed_at;
         if (gpu_reading.metric.status == Status::valid) {
             gpu_failures = 0;
-            gpu_next = now + std::chrono::milliseconds(interval);
+            gpu_next = completed_at + std::chrono::milliseconds(interval);
             if (vendor_active) {
                 adapter.reset();
                 caps.clear();
             }
         } else {
             gpu_failures = std::min(gpu_failures + 1, 5U);
-            gpu_next = now + std::chrono::milliseconds(
-                                 std::max(interval, std::min(30U, 1U << gpu_failures) * 1000U));
+            gpu_next = completed_at + std::chrono::milliseconds(std::max(
+                                          interval, std::min(30U, 1U << gpu_failures) * 1000U));
         }
     }
     void sample_windows_gpu(const Device &selected_device, Clock::time_point now) {
@@ -340,7 +375,10 @@ struct TemperatureProviders::State {
         }
     }
 };
-TemperatureProviders::TemperatureProviders(TemperatureIo io) {
+TemperatureProviders::TemperatureProviders(TemperatureCadence &cadence, TemperatureIo io) {
+    if (!io.now) {
+        io.now = Clock::now;
+    }
     if (!io.open_disk) {
         io.open_disk = [](const Device &device) {
             return CreateFileW(device.device_path.c_str(), 0,
@@ -367,11 +405,28 @@ TemperatureProviders::TemperatureProviders(TemperatureIo io) {
     if (!io.cancel_disk) {
         io.cancel_disk = CancelIoEx;
     }
-    state_ = std::make_unique<State>(std::move(io));
+    state_ = std::make_unique<State>(std::move(io), cadence);
 }
 TemperatureProviders::~TemperatureProviders() = default;
 std::size_t TemperatureProviders::disk_request_count() const noexcept {
     return state_->disks.size();
+}
+void TemperatureProviders::suspend() {
+    auto &state = *state_;
+    state.enabled = false;
+    state.gpu_enabled = false;
+    state.cpu.set_enabled(false);
+    static_cast<void>(state.cpu.sample(state.io.now, state.interval));
+    state.adapter.reset();
+    std::vector<D3DKMT_ADAPTER_PERFDATACAPS>().swap(state.caps);
+    state.vendor.reset();
+    for (auto &[id, disk] : state.disks) {
+        disk->enabled = false;
+        disk->cancel();
+        disk->sample(state.io.now, state.interval, state.cadence.latest_drive);
+    }
+    // Pending requests keep their buffers until completion or joined teardown.
+    std::erase_if(state.disks, [](const auto &entry) { return !entry.second->pending; });
 }
 void TemperatureProviders::configure(const Catalog &catalog, const std::optional<Device> &gpu,
                                      const Settings &settings, bool reset,
@@ -403,7 +458,7 @@ void TemperatureProviders::configure(const Catalog &catalog, const std::optional
         if (reset || !enabled || (found != catalog.disks.end() && disk->device != *found)) {
             disk->cancel();
             disk->enabled = false;
-            disk->sample(Clock::now(), state.interval);
+            disk->sample(state.io.now, state.interval, state.cadence.latest_drive);
             disk->next = {};
             disk->reading =
                 missing({}, L"Drive temperature awaiting observation", Status::warming_up);
@@ -419,7 +474,7 @@ void TemperatureProviders::configure(const Catalog &catalog, const std::optional
     std::erase_if(state.disks, [&](const auto &entry) {
         return !entry.second->pending &&
                (!entry.second->enabled ||
-                std::ranges::find(catalog.disks, entry.first, &Device::id) == catalog.disks.end());
+                !std::ranges::contains(catalog.disks, entry.first, &Device::id));
     });
     if (state.enabled && !disk_discovery_failed) {
         for (const auto &device : catalog.disks) {
@@ -433,54 +488,79 @@ void TemperatureProviders::configure(const Catalog &catalog, const std::optional
             auto disk = std::make_unique<DiskRequest>(state.io);
             disk->device = device;
             disk->enabled = true;
+            // Recreated requests may belong to a just-hidden device. Reuse the latest
+            // drive attempt as a conservative floor without retaining hidden request state.
+            disk->last_attempt = state.cadence.latest_drive;
             state.disks.emplace(device.id, std::move(disk));
         }
     }
 }
-void TemperatureProviders::sample(Snapshot &snapshot, Clock::time_point now) {
+void TemperatureProviders::sample(Snapshot &snapshot, Clock::time_point now,
+                                  const HiddenDiskIds &hidden_disks) {
+    sample(snapshot, [now] { return now; }, hidden_disks);
+}
+void TemperatureProviders::sample(Snapshot &snapshot, const HiddenDiskIds &hidden_disks) {
+    sample(snapshot, state_->io.now, hidden_disks);
+}
+void TemperatureProviders::sample(Snapshot &snapshot, const TemperatureClock &clock,
+                                  const HiddenDiskIds &hidden_disks) {
     auto &state = *state_;
+    const auto reap_disks = [&] {
+        std::erase_if(state.disks, [](const auto &entry) {
+            return !entry.second->enabled && !entry.second->pending;
+        });
+    };
+    const TemperatureReading paused{.metric = {.unit = Unit::celsius}};
+    if (!state.enabled) {
+        // Disabled sources stay idle. Only already-cancelled requests need completion
+        // checks before their buffers can be released.
+        static_cast<void>(state.cpu.sample(clock, state.interval));
+        for (auto &[id, request] : state.disks) {
+            request->sample(clock, state.interval, state.cadence.latest_drive);
+        }
+        reap_disks();
+        snapshot.cpu_temperature = snapshot.gpu_temperature = snapshot.ram_temperature = paused;
+        for (auto &disk : snapshot.disks) {
+            disk.temperature = paused;
+        }
+        return;
+    }
     try {
-        const auto &cpu = state.cpu.sample(now, state.interval);
-        snapshot.cpu_temperature = state.enabled ? cpu : missing({}, L"Disabled — sampling paused");
+        snapshot.cpu_temperature = state.cpu.sample(clock, state.interval);
     } catch (...) {
         snapshot.cpu_temperature =
-            missing(now, L"CPU temperature provider exception", Status::error);
+            missing(clock(), L"CPU temperature provider exception", Status::error);
     }
     try {
-        state.sample_gpu(now);
+        state.sample_gpu(clock);
         snapshot.gpu_temperature =
-            state.gpu_enabled && state.gpu
-                ? state.gpu_reading
-                : missing(now, !state.enabled      ? L"Disabled — sampling paused"
-                               : state.gpu_enabled ? L"No selected GPU"
-                                                   : L"Hidden — sampling paused");
+            state.gpu_enabled ? (state.gpu ? state.gpu_reading : missing({}, L"No selected GPU"))
+                              : paused;
     } catch (...) {
+        const auto failed_at = clock();
+        state.cadence.gpu = failed_at;
+        state.gpu_next = failed_at + std::chrono::seconds(30);
         snapshot.gpu_temperature =
-            missing(now, L"GPU temperature provider exception", Status::error);
-    }
-    if (!state.enabled) {
-        snapshot.ram_temperature = missing({}, L"Disabled — sampling paused");
+            missing(failed_at, L"GPU temperature provider exception", Status::error);
     }
     for (auto &[id, request] : state.disks) {
         try {
-            request->sample(now, state.interval);
+            request->sample(clock, state.interval, state.cadence.latest_drive);
         } catch (...) {
-            request->reading = missing(now, L"Drive temperature provider exception", Status::error);
+            request->reading =
+                missing(clock(), L"Drive temperature provider exception", Status::error);
         }
     }
-    std::erase_if(state.disks, [](const auto &entry) {
-        return !entry.second->enabled && !entry.second->pending;
-    });
+    reap_disks();
     for (auto &disk : snapshot.disks) {
         const auto found = state.disks.find(disk.id);
-        disk.temperature =
-            state.enabled && found != state.disks.end() && found->second->enabled
-                ? found->second->reading
-                : missing(
-                      {},
-                      state.enabled
-                          ? L"Drive hidden, removed, or discovery unavailable — temperature paused"
-                          : L"Disabled — sampling paused");
+        if (found != state.disks.end() && found->second->enabled) {
+            disk.temperature = found->second->reading;
+        } else if (disk_hidden(hidden_disks, disk.id)) {
+            disk.temperature = paused;
+        } else {
+            disk.temperature = missing({}, L"Drive temperature interface unavailable");
+        }
     }
 }
 } // namespace loadbar

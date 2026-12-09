@@ -10,7 +10,7 @@ namespace loadbar {
 class SessionPeaks {
   public:
     static constexpr std::size_t kMaximumStreams = 4096;
-    void observe(Snapshot &snapshot);
+    void observe(Snapshot &snapshot, const Settings &settings = {});
     void observe(Gauge direction, Metric &metric);
 
   private:

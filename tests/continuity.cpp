@@ -153,6 +153,103 @@ void recovery_tests() {
                 !new_device.disks[0].read.retained,
             "Device changes do not borrow another device's reading");
 }
+void temperature_visibility_tests() {
+    DisplayContinuity state;
+    auto first = sample();
+    using Reading = TemperatureReading Snapshot::*;
+    constexpr std::array members{&Snapshot::cpu_temperature, &Snapshot::ram_temperature,
+                                 &Snapshot::gpu_temperature};
+    const TemperatureReading observed{{62, Status::valid, Unit::celsius, first.timestamp},
+                                      L"Initial main sensor"};
+    for (const Reading member : members) {
+        first.*member = observed;
+    }
+    first.disks[0].temperature = observed;
+    state.observe(first);
+
+    Settings hidden;
+    for (const bool global : {true, false}) {
+        hidden.show_temperatures = !global;
+        hidden.gpu_visible = global;
+        hidden.hidden_disks = global ? HiddenDiskIds{} : HiddenDiskIds{L"disk-a"};
+        auto paused = sample(2);
+        state.observe(paused, hidden);
+        require(!paused.gpu_temperature.metric.retained && paused.gpu_temperature.sensor.empty() &&
+                    !paused.disks[0].temperature.metric.retained &&
+                    paused.disks[0].temperature.sensor.empty(),
+                "Disabled or hidden temperature rows do not copy retained metadata");
+        require(paused.cpu_temperature.metric.retained.has_value() == !global,
+                "Individual visibility pauses only the selected temperature sources");
+    }
+    auto resumed = sample(3);
+    state.observe(resumed);
+    for (const auto *row : {&resumed.cpu_temperature, &resumed.ram_temperature,
+                            &resumed.gpu_temperature, &resumed.disks[0].temperature}) {
+        require(row->metric.retained == ObservedValue{62, first.timestamp} &&
+                    row->sensor == observed.sensor,
+                "Showing temperatures restores their original observation and sensor scope");
+    }
+}
+void utilization_visibility_tests() {
+    SessionPeaks peaks;
+    DisplayContinuity state;
+    Settings first_selection;
+    first_selection.gpu_id = L"gpu-a";
+    first_selection.network_id = L"nic-a";
+    auto first = sample();
+    first.gpu_memory_label = L"GPU shared";
+    peaks.observe(first, first_selection);
+    state.observe(first, first_selection);
+
+    auto hidden_settings = first_selection;
+    hidden_settings.gpu_visible = hidden_settings.network_visible = false;
+    hidden_settings.hidden_disks = {L"disk-a"};
+    auto hidden = sample(2);
+    // A provider delivering data across a visibility change cannot advance cached streams.
+    hidden.gauges[1].value = 95;
+    hidden.gauges[4].value = 9999;
+    hidden.disks[0].read.value = 9999;
+    hidden.gpu_memory_label = L"GPU VRAM";
+    peaks.observe(hidden, hidden_settings);
+    state.observe(hidden, hidden_settings);
+    require(!hidden.gauges[1].retained && !hidden.gpu_memory_bytes.retained &&
+                !hidden.gauges[4].retained && !hidden.gauges[4].session_peak &&
+                !hidden.disks[0].read.retained && !hidden.disks[0].read.session_peak &&
+                hidden.gauges[0].retained.has_value(),
+            "Hidden device data cannot populate or advance visible continuity and peaks");
+
+    hidden_settings.gpu_id = L"unobserved-gpu";
+    hidden_settings.network_id = L"unobserved-nic";
+    auto missing = sample(3);
+    set_snapshot_status(missing, Status::unavailable, L"No trusted binding");
+    missing.gpu_id.clear();
+    missing.network_id.clear();
+    missing.gpu_memory_capacity = 0;
+    state.observe(missing, hidden_settings);
+    hidden_settings.gpu_visible = hidden_settings.network_visible = true;
+    state.observe(missing, hidden_settings);
+    require(missing.gpu_id.empty() && missing.network_id.empty() && !missing.gauges[1].retained &&
+                !missing.gauges[4].retained,
+            "Showing a changed unresolved preference cannot borrow a hidden device's readings");
+
+    auto resumed = sample(4);
+    set_snapshot_status(resumed, Status::warming_up, L"Re-prime shown devices");
+    resumed.gpu_id.clear();
+    resumed.network_id.clear();
+    resumed.gpu_memory_capacity = 0;
+    peaks.observe(resumed, first_selection);
+    state.observe(resumed, first_selection);
+    require(resumed.gpu_id == first.gpu_id && resumed.network_id == first.network_id &&
+                resumed.gauges[1].retained == ObservedValue{50, first.timestamp} &&
+                resumed.gauges[4].retained == ObservedValue{50, first.timestamp, 50} &&
+                resumed.gauges[4].session_peak == 50 &&
+                resumed.disks[0].read.retained == ObservedValue{100, first.timestamp, 100} &&
+                resumed.disks[0].read.session_peak == 100 &&
+                resumed.gpu_memory_label == first.gpu_memory_label &&
+                resumed.gpu_memory_capacity == first.gpu_memory_capacity &&
+                resumed.gpu_memory_bytes.retained == first.gpu_memory_bytes.retained,
+            "Showing a known device restores its scoped readings, original ages and peaks");
+}
 void coalescing_tests() {
     SessionPeaks peaks;
     DisplayContinuity shared_state;
@@ -299,6 +396,48 @@ void gpu_fault_tests() {
         }
     }
 }
+void gpu_memory_query_costs() {
+    const auto now = Clock::time_point{} + std::chrono::seconds(1);
+    Device device{DeviceKind::gpu, L"gpu-test", L"Test GPU", 42, 0, 200, true, true};
+    unsigned engines{}, dedicated{}, shared{};
+    const auto rows = [&] {
+        return std::vector<std::vector<CounterItem>>{
+            {{L"luid_0x0_0x2a_phys_0", {100, Status::valid, Unit::bytes, now, {}, {}}}}};
+    };
+    const auto sample_device = [&] {
+        Snapshot snapshot;
+        collect_gpu_readings(
+            snapshot, device, now,
+            [&] {
+                ++engines;
+                return std::vector<std::vector<CounterItem>>(1);
+            },
+            [&] {
+                ++dedicated;
+                return rows();
+            },
+            [&] {
+                ++shared;
+                return rows();
+            });
+        return snapshot;
+    };
+    auto snapshot = sample_device();
+    require(engines == 1 && dedicated == 0 && shared == 1 &&
+                snapshot.gpu_memory_label == L"GPU shared" && snapshot.gauges[3].value == 50,
+            "Zero dedicated capacity skips its query and keeps verified shared memory");
+    device.capacity = 200;
+    snapshot = sample_device();
+    require(engines == 2 && dedicated == 1 && shared == 1 &&
+                snapshot.gpu_memory_label == L"GPU VRAM",
+            "Fresh dedicated memory avoids invoking the shared query");
+    device.memory_scope_known = false;
+    snapshot = sample_device();
+    require(engines == 3 && dedicated == 1 && shared == 1 &&
+                snapshot.gauges[3].status == Status::unavailable &&
+                snapshot.gauges[3].detail.contains(L"physical scope could not be verified"),
+            "Unverified adapter scope skips both memory queries and preserves its diagnostic");
+}
 void selection_and_failure_tests() {
     DisplayContinuity state;
     SessionPeaks peaks;
@@ -355,47 +494,38 @@ void selection_and_failure_tests() {
     require(slot.take().has_value(), "UI consumes initial reading");
     auto newer = sample(5);
     newer.processors[0].utilization.value = 20;
+    newer.generation = 2;
     state.observe(newer, a);
     const auto catalog = std::make_shared<const Catalog>();
-    slot.publish(Delivery{newer, catalog}, notify);
-    publish_worker_failure(slot, 2, 1, notify);
+    slot.publish(Delivery{newer, catalog, 1}, notify);
+    // Terminal signaling is independent of the mailbox. The UI can take the latest
+    // completed observation when its supervised worker exits.
     auto failure = slot.take();
     if (!failure) {
         throw std::runtime_error("Expected pending worker-failure delivery");
     }
-    require(failure && failure->worker_failed && failure->has_snapshot &&
-                failure->catalog == catalog && posts == 2,
-            "Fatal worker delivery preserves pending snapshot/catalog and coalesces notification");
-    require(
-        accept_delivery(*failure, 1, 99) && !accept_delivery(*failure, 2, 1),
-        "Current-worker failure survives configuration advance; retired-worker failure is ignored");
+    require(failure->catalog == catalog && posts == 2,
+            "The mailbox preserves the newest completed snapshot and catalog");
+    require(accept_delivery(*failure, 1, 2) && !accept_delivery(*failure, 1, 3) &&
+                !accept_delivery(*failure, 2, 2),
+            "A terminal snapshot must match both the active configuration and worker");
     set_snapshot_status(failure->snapshot, Status::error, L"Worker stopped");
     require(failure->snapshot.processors[0].utilization.status == Status::error &&
                 presented_metric(failure->snapshot.processors[0].utilization).value == 20,
             "Failure presents newest completed 20, not UI's older 10");
-    publish_worker_failure(slot, 3, 1, notify);
-    failure = slot.take();
-    require(failure && failure->worker_failed && !failure->has_snapshot &&
-                failure->snapshot.generation == 3,
-            "Failure without pending observation tells UI to retain its own latest snapshot");
-    slot.publish(Delivery{newer, catalog}, [] { return false; });
-    publish_worker_failure(slot, 4, 1, notify);
-    failure = slot.take();
-    require(failure && failure->has_snapshot && failure->worker_failed,
-            "Failure retries a failed notification while preserving its observation");
-    slot.publish(Delivery{newer, catalog}, [] { return false; });
-    // WM_APP fallback consumes the same pending delivery if failure publication itself throws.
+    require(!slot.take(), "Failure without new data leaves the UI's last observation intact");
+    slot.publish(Delivery{newer, catalog, 1}, [] { return false; });
     failure = slot.take();
     require(failure && failure->snapshot.processors[0].utilization.value == 20,
-            "Fallback notification can consume the newest pending observation");
-    slot.publish(Delivery{newer, catalog, false, true, 2}, notify);
+            "An independent terminal signal can take a snapshot after a failed post");
+    slot.publish(Delivery{newer, catalog, 2}, notify);
     const auto replacement = slot.take();
-    require(replacement && accept_delivery(*replacement, 2, 0) &&
-                !accept_delivery(*replacement, 1, 0) && !accept_delivery(*replacement, 2, 99),
+    require(replacement && accept_delivery(*replacement, 2, 2) &&
+                !accept_delivery(*replacement, 1, 2) && !accept_delivery(*replacement, 2, 99),
             "Healthy deliveries match worker lifetime and configuration separately");
     slot.close();
     const int before_close = posts;
-    publish_worker_failure(slot, 5, 1, notify);
+    slot.publish(Delivery{newer, catalog, 1}, notify);
     require(!slot.take() && posts == before_close, "Shutdown prevents late failure publication");
 }
 class Shell final : public ShellPort {
@@ -487,8 +617,9 @@ void appearance_tests() {
                 gauge_palette(Gauge::disk_write).hue == rgb(0x36884D),
             "Exact disk hues");
     const auto old = decode_settings(L"Loadbar 4 2 6 1000 \"monitor\" \"gpu\" \"nic\" 1 1 1 1");
-    require(old && encode_settings(*old) ==
-                       L"Loadbar 13 2 40 1000 \"monitor\" \"gpu\" \"nic\" 1 1 1 0 0 0 1 1 1 1 1",
+    require(old &&
+                encode_settings(*old) ==
+                    L"Loadbar 14 2 40 1000 \"monitor\" \"gpu\" \"nic\" 1 1 1 0 0 0 1 1 1 1 1 \"\"",
             "Migration retires appearance switches and raises old sizes to 40 DIPs");
     require(!decode_settings(L"Loadbar 5 2 6 1000 \"\" \"\" \"\" 1 0 0 0") &&
                 !decode_settings(L"Loadbar 5 2 6 1000 \"\" \"\" \"\" 3"),
@@ -498,9 +629,12 @@ void appearance_tests() {
 void run_continuity_tests() {
     reading_tests();
     recovery_tests();
+    temperature_visibility_tests();
+    utilization_visibility_tests();
     coalescing_tests();
     gpu_fault_tests();
     gpu_fallback_tests();
+    gpu_memory_query_costs();
     selection_and_failure_tests();
     thickness_tests();
     appearance_tests();

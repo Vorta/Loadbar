@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
-#include <set>
+#include <limits>
+#include <ranges>
+#include <utility>
 namespace loadbar {
 namespace {
 using namespace strip_style;
@@ -31,18 +33,27 @@ struct CpuGrid {
     float band{22}, minimum_width{48}, preferred_width{48};
     bool uniform{};
 };
-CpuGrid cpu_grid(const std::vector<Processor> &processors, float width, bool squares) {
-    CpuGrid result;
+struct CpuTopology {
     std::vector<Core> cores;
+    std::vector<int> class_sizes;
+    std::span<const Processor> processors;
+};
+CpuTopology order_cpu(std::span<const Processor> processors) {
+    CpuTopology topology{.processors = processors};
+    auto &cores = topology.cores;
     cores.reserve(processors.size());
-    std::set<unsigned> classes;
+    bool complete = !processors.empty();
+    unsigned low = std::numeric_limits<unsigned>::max(), high{};
     for (std::size_t i = 0; i < processors.size(); ++i) {
         const auto &c = cores.emplace_back(processors[i].core, i, processors[i].efficiency_class);
         if (c.efficiency) {
-            classes.insert(*c.efficiency);
+            low = std::min(low, *c.efficiency);
+            high = std::max(high, *c.efficiency);
+        } else {
+            complete = false;
         }
     }
-    const bool hybrid = classes.size() > 1;
+    const bool hybrid = complete && high != low;
     std::ranges::sort(cores, [&](const Core &a, const Core &b) {
         if (hybrid && a.efficiency != b.efficiency) {
             return a.efficiency > b.efficiency;
@@ -50,7 +61,26 @@ CpuGrid cpu_grid(const std::vector<Processor> &processors, float width, bool squ
         return a.key != b.key ? a.key < b.key
                               : processors[a.processor].id < processors[b.processor].id;
     });
-    if (!hybrid) {
+    if (hybrid) {
+        std::optional<unsigned> previous;
+        for (const auto &core : cores) {
+            if (core.efficiency != previous) {
+                topology.class_sizes.push_back(0);
+                previous = core.efficiency;
+            }
+            ++topology.class_sizes.back();
+        }
+    }
+    return topology;
+}
+CpuGrid cpu_grid(const CpuTopology &topology, float width, bool squares, bool materialize) {
+    CpuGrid result;
+    const auto &cores = topology.cores;
+    const auto processors = topology.processors;
+    if (materialize) {
+        result.cells.reserve(cores.size());
+    }
+    if (topology.class_sizes.empty()) {
         result.uniform = true;
         const int columns = std::max(
             1, std::min(static_cast<int>(cores.size()), static_cast<int>((width + 2) / 8)));
@@ -61,7 +91,7 @@ CpuGrid cpu_grid(const std::vector<Processor> &processors, float width, bool squ
                                     (result.band + 2) / static_cast<float>(std::max(1, rows)) - 2);
         result.preferred_width =
             cores.empty() ? 48.0F : std::min(width, static_cast<float>(columns) * (side + 2) - 2);
-        for (std::size_t i = 0; i < cores.size(); ++i) {
+        for (std::size_t i = 0; materialize && i < cores.size(); ++i) {
             const auto &core = cores[i];
             const auto row = static_cast<int>(i) / columns;
             result.cells.push_back({{{0, static_cast<float>(row) * (side + 2), side, side},
@@ -74,40 +104,36 @@ CpuGrid cpu_grid(const std::vector<Processor> &processors, float width, bool squ
         }
         return result;
     }
-    const unsigned highest = classes.empty() ? 0 : *classes.rbegin();
-    const auto p_count = std::ranges::count_if(
-        cores, [&](const Core &c) { return c.efficiency && *c.efficiency == highest; });
     const int columns =
-        std::max(1, std::min(static_cast<int>(p_count), static_cast<int>((width + 2) / 16.0F)));
+        std::max(1, std::min(topology.class_sizes.front(), static_cast<int>((width + 2) / 16.0F)));
     result.minimum_width = static_cast<float>(columns) * 16.0F - 2;
     // Preserve the 2:1 class width relationship without stretching a small CPU over
     // a device-sized allocation. At the reference scale P/E tiles are 22/10 DIPs wide.
     result.preferred_width =
         squares ? result.minimum_width : std::min(width, static_cast<float>(columns) * 24 - 2);
-    int column{};
-    float y{}, row_height{};
-    std::optional<unsigned> previous;
-    for (const auto &core : cores) {
-        const bool performance = hybrid && core.efficiency && *core.efficiency == highest;
-        const int cols = hybrid && !performance ? columns * 2 : columns;
-        const float ch = performance ? 14.0F : 6.0F;
-        if (column > 0 && (column >= cols || (hybrid && core.efficiency != previous))) {
-            y += row_height + 2;
-            column = 0;
-            row_height = 0;
+    std::size_t logical{};
+    float y{};
+    for (const auto &[group, count] : std::views::enumerate(topology.class_sizes)) {
+        const int cols = group == 0 ? columns : columns * 2;
+        const float height = group == 0 ? 14.0F : 6.0F;
+        if (materialize) {
+            for (int i = 0; i < count; ++i) {
+                const auto &core = cores[logical++];
+                const auto &processor = processors[core.processor];
+                const int row = i / cols;
+                result.cells.push_back({{{0, y + static_cast<float>(row) * (height + 2), 0, height},
+                                         core.key,
+                                         processor.mapped,
+                                         processor.id,
+                                         core.processor},
+                                        i % cols,
+                                        cols});
+            }
         }
-        result.cells.push_back({{{0, y, 0, ch},
-                                 core.key,
-                                 processors[core.processor].mapped,
-                                 processors[core.processor].id,
-                                 core.processor},
-                                column,
-                                cols});
-        row_height = std::max(row_height, ch);
-        ++column;
-        previous = core.efficiency;
+        const int rows = (count + cols - 1) / cols;
+        y += static_cast<float>(rows) * (height + 2);
     }
-    result.band = std::max(22.0F, y + row_height);
+    result.band = std::max(22.0F, y - 2);
     return result;
 }
 void move(Box &b, float x, float y) {
@@ -167,31 +193,19 @@ struct LayoutPlan {
                (horizontal && first == 0 && end == count ? gap + kDividerWidth : 0);
     }
 };
-float cpu_readout_width(const std::vector<Processor> &processors) {
-    const auto first = processors.empty() ? std::nullopt : processors.front().efficiency_class;
-    bool hybrid = false;
-    for (const auto &processor : processors) {
-        if (!processor.efficiency_class) {
-            return kCpuReadoutWidth;
-        }
-        hybrid |= processor.efficiency_class != first;
-    }
-    return hybrid ? kHybridReadoutWidth : kCpuReadoutWidth;
-}
-bool valid_inputs(float width, float height, const std::vector<Processor> &processors,
+bool valid_inputs(float width, float height, std::span<const Processor> processors,
                   float text_scale, std::size_t disk_count) {
     return std::isfinite(width) && std::isfinite(height) && width >= 1 && height >= 1 &&
            width <= 100000 && height <= 100000 && std::isfinite(text_scale) && text_scale >= 1 &&
            text_scale <= 2.25F && processors.size() <= 65536 && disk_count <= 1024;
 }
-std::optional<LayoutPlan> compact_plan(float width, float height, bool horizontal,
-                                       const std::vector<Processor> &processors, float text_scale,
-                                       std::size_t disk_count, const Settings &settings) {
-    if (!valid_inputs(width, height, processors, text_scale, disk_count)) {
-        return std::nullopt;
-    }
-    const float w = width / text_scale, h = height / text_scale;
-    std::vector<unsigned> kinds{0, 1};
+LayoutPlan widget_plan(const CpuTopology &topology, std::size_t disk_count,
+                       const Settings &settings) {
+    LayoutPlan plan;
+    auto &kinds = plan.kinds;
+    kinds.reserve(2 + disk_count + settings.gpu_visible + settings.network_visible);
+    kinds.push_back(0);
+    kinds.push_back(1);
     if (settings.gpu_visible) {
         kinds.push_back(2);
     }
@@ -199,9 +213,7 @@ std::optional<LayoutPlan> compact_plan(float width, float height, bool horizonta
     if (settings.network_visible) {
         kinds.push_back(4);
     }
-    LayoutPlan plan;
     plan.count = static_cast<int>(kinds.size());
-    plan.kinds = std::move(kinds);
     plan.gap = settings.always_show_readout ? kReadoutWidgetGap : kWidgetGap;
     // The former 16-DIP widget gap also supplied temperature clearance. Keep that
     // clearance inside the vertical group when using the tighter readout gap.
@@ -212,11 +224,18 @@ std::optional<LayoutPlan> compact_plan(float width, float height, bool horizonta
     plan.readout_offsets.push_back(0);
     for (const auto kind : plan.kinds) {
         const float width_for_text =
-            kind == 0 ? cpu_readout_width(processors) : device_readout_width(kind);
+            kind == 0 ? (topology.class_sizes.empty() ? kCpuReadoutWidth : kHybridReadoutWidth)
+                      : device_readout_width(kind);
         plan.readout_offsets.push_back(
             plan.readout_offsets.back() +
             (settings.always_show_readout ? width_for_text + kReadoutGap : 0));
     }
+    return plan;
+}
+bool compact_fit(LayoutPlan &plan, float width, float height, bool horizontal,
+                 const CpuTopology &topology, float text_scale, const Settings &settings,
+                 bool materialize) {
+    const float w = width / text_scale, h = height / text_scale;
     const int count = plan.count;
     if (!horizontal) {
         // Wrap vertical widgets into columns when the edge cannot hold their readouts.
@@ -237,7 +256,7 @@ std::optional<LayoutPlan> compact_plan(float width, float height, bool horizonta
             if (budget < 48) {
                 continue;
             }
-            auto cpu = cpu_grid(processors, budget, settings.cpu_squares);
+            auto cpu = cpu_grid(topology, budget, settings.cpu_squares, false);
             if (cpu.band > available || cpu.preferred_width > budget) {
                 continue;
             }
@@ -253,13 +272,14 @@ std::optional<LayoutPlan> compact_plan(float width, float height, bool horizonta
             if (used_h > h + 0.0001F) {
                 continue;
             }
-            plan.cpu = std::move(cpu);
+            plan.cpu = materialize ? cpu_grid(topology, budget, settings.cpu_squares, true)
+                                   : std::move(cpu);
             plan.columns = used_columns;
             plan.minimum_width = minimum_w;
             plan.minimum_height = used_h;
-            return plan;
+            return true;
         }
-        return std::nullopt;
+        return false;
     }
     for (int cols = horizontal ? count : 1; cols >= 1; --cols) {
         const float overhead = plan.group_overhead(0, cols, true, cols);
@@ -271,10 +291,10 @@ std::optional<LayoutPlan> compact_plan(float width, float height, bool horizonta
             other_minimum = std::max(other_minimum, plan.group_overhead(first, end, true, slots) +
                                                         static_cast<float>(slots) * 48);
         }
-        if (cpu_budget < (processors.empty() ? 48.0F : 6.0F) || other_minimum > w) {
+        if (cpu_budget < (topology.cores.empty() ? 48.0F : 6.0F) || other_minimum > w) {
             continue;
         }
-        auto cpu = cpu_grid(processors, cpu_budget, settings.cpu_squares);
+        auto cpu = cpu_grid(topology, cpu_budget, settings.cpu_squares, false);
         if (cpu.minimum_width > cpu_budget) {
             continue;
         }
@@ -284,48 +304,49 @@ std::optional<LayoutPlan> compact_plan(float width, float height, bool horizonta
         if (used_h <= h) {
             plan.minimum_width = std::max(
                 overhead + cpu.preferred_width + static_cast<float>(cols - 1) * 48, other_minimum);
-            plan.cpu = std::move(cpu);
+            plan.cpu = materialize ? cpu_grid(topology, cpu_budget, settings.cpu_squares, true)
+                                   : std::move(cpu);
             plan.columns = cols;
             plan.minimum_height = used_h;
-            return plan;
+            return true;
         }
     }
-    return std::nullopt;
+    return false;
 }
 struct CompactLayout {
     float thickness{};
     LayoutPlan plan;
 };
 std::optional<CompactLayout> compact_minimum(float length, float maximum, bool horizontal,
-                                             const std::vector<Processor> &processors,
-                                             float text_scale, std::size_t disk_count,
-                                             const Settings &settings) {
+                                             const CpuTopology &topology, float text_scale,
+                                             std::size_t disk_count, const Settings &settings,
+                                             bool materialize) {
     if (!std::isfinite(maximum) || maximum < 40 || maximum > 100000) {
         return std::nullopt;
     }
-    const auto plan_at = [&](int thickness) {
+    auto plan = widget_plan(topology, disk_count, settings);
+    const auto fits_at = [&](int thickness, bool cells = false) {
         const auto t = static_cast<float>(thickness);
-        return compact_plan(horizontal ? length : t, horizontal ? t : length, horizontal,
-                            processors, text_scale, disk_count, settings);
+        return compact_fit(plan, horizontal ? length : t, horizontal ? t : length, horizontal,
+                           topology, text_scale, settings, cells);
     };
     int low = 40, high = static_cast<int>(std::floor(maximum));
-    if (!plan_at(high)) {
+    if (!fits_at(high)) {
         return std::nullopt;
     }
     // Compact feasibility is monotonic: more thickness only adds usable space.
     while (low < high) {
         const int middle = low + (high - low) / 2;
-        if (plan_at(middle)) {
+        if (fits_at(middle)) {
             high = middle;
         } else {
             low = middle + 1;
         }
     }
-    auto plan = plan_at(low);
-    if (!plan) {
+    if (!fits_at(low, materialize)) {
         return std::nullopt;
     }
-    return CompactLayout{static_cast<float>(low), std::move(*plan)};
+    return CompactLayout{static_cast<float>(low), std::move(plan)};
 }
 struct FittedCpu {
     CpuGrid grid;
@@ -369,36 +390,33 @@ FittedCpu fill_uniform_grid(FittedCpu fitted, float length, float thickness) {
     }
     return fitted;
 }
-FittedCpu fit_square_cpu(const std::vector<Processor> &processors, float length, float thickness) {
-    FittedCpu result{cpu_grid(processors, length, true)};
-    if (processors.empty()) {
-        return result;
+FittedCpu fit_square_cpu(const CpuTopology &topology, float length, float thickness) {
+    if (topology.cores.empty()) {
+        return {cpu_grid(topology, length, true, false)};
     }
     const auto candidate = [&](float factor) {
-        return cpu_grid(processors, length / factor, true);
+        return cpu_grid(topology, length / factor, true, false);
     };
     const auto fits = [&](const CpuGrid &grid, float factor) {
         return grid.band * factor <= thickness && grid.preferred_width * factor <= length &&
                grid.minimum_width * factor <= length;
     };
     float low = 1, high = std::max(1.0F, thickness / 22);
-    auto grid = candidate(high);
-    if (fits(grid, high)) {
-        return fill_uniform_grid({std::move(grid), high}, length, thickness);
-    }
-    // At larger scales the longitudinal budget shrinks, so grid bands can only increase.
-    // Bounded bisection fits complete rows; it never shrinks tiles below their readable size.
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        const float middle = (low + high) / 2;
-        grid = candidate(middle);
-        if (fits(grid, middle)) {
-            low = middle;
-            result = {std::move(grid), middle};
-        } else {
-            high = middle;
+    if (fits(candidate(high), high)) {
+        low = high;
+    } else {
+        // Fit complete rows without building a tile grid for each trial scale.
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            const float middle = (low + high) / 2;
+            if (fits(candidate(middle), middle)) {
+                low = middle;
+            } else {
+                high = middle;
+            }
         }
     }
-    return fill_uniform_grid(std::move(result), length, thickness);
+    return fill_uniform_grid({cpu_grid(topology, length / low, true, true), low}, length,
+                             thickness);
 }
 void place_cpu(Layout &layout, const CpuGrid &grid, float width, float factor, Edge edge,
                float scale) {
@@ -429,8 +447,7 @@ void place_cpu(Layout &layout, const CpuGrid &grid, float width, float factor, E
     }
 }
 Layout arrange_vertical(const LayoutPlan &plan, float width, float height, float scale,
-                        Alignment alignment, Edge edge, const std::vector<Processor> &processors,
-                        bool squares) {
+                        Alignment alignment, Edge edge, const CpuTopology &topology, bool squares) {
     Layout l;
     l.content_scale = scale;
     const float w = width / scale, h = height / scale;
@@ -442,7 +459,7 @@ Layout arrange_vertical(const LayoutPlan &plan, float width, float height, float
                                static_cast<float>(plan.columns);
     const float usable_height = h - plan.group_overhead(0, rows, false, rows);
     const float cpu_budget = usable_height - static_cast<float>(rows - 1) * 22;
-    auto fitted = squares ? fit_square_cpu(processors, cpu_budget, column_width)
+    auto fitted = squares ? fit_square_cpu(topology, cpu_budget, column_width)
                           : FittedCpu{plan.cpu, std::min(column_width / plan.cpu.band,
                                                          cpu_budget / plan.cpu.preferred_width)};
     const float cpu_width = fitted.grid.band * fitted.factor;
@@ -502,10 +519,9 @@ Layout arrange_vertical(const LayoutPlan &plan, float width, float height, float
     return l;
 }
 Layout arrange(const LayoutPlan &plan, float width, float height, bool horizontal, float scale,
-               Alignment alignment, Edge edge, const std::vector<Processor> &processors,
-               bool squares) {
+               Alignment alignment, Edge edge, const CpuTopology &topology, bool squares) {
     if (!horizontal) {
-        return arrange_vertical(plan, width, height, scale, alignment, edge, processors, squares);
+        return arrange_vertical(plan, width, height, scale, alignment, edge, topology, squares);
     }
     Layout l;
     l.content_scale = scale;
@@ -520,7 +536,7 @@ Layout arrange(const LayoutPlan &plan, float width, float height, bool horizonta
             : (h - 18 - static_cast<float>(rows - 1) * plan.gap) / static_cast<float>(rows);
     const float cpu_budget = graphics - static_cast<float>(cols - 1) * 48;
     auto fitted =
-        squares ? fit_square_cpu(processors, cpu_budget, available_band) : FittedCpu{plan.cpu};
+        squares ? fit_square_cpu(topology, cpu_budget, available_band) : FittedCpu{plan.cpu};
     const float cpu_width = std::min(fitted.grid.preferred_width * fitted.factor, cpu_budget);
     // All device meters share the remainder. With wrapped rows, also respect the
     // full device-only row; its free space follows the selected content alignment.
@@ -597,9 +613,11 @@ Layout make_layout(float width, float height, Edge edge, const std::vector<Proce
     if (!valid_inputs(width, height, processors, text_scale, disk_count)) {
         return {};
     }
+    const auto topology = order_cpu(processors);
     const float thickness = horizontal ? height : width;
-    const auto compact = compact_minimum(horizontal ? width : height, std::ceil(thickness),
-                                         horizontal, processors, text_scale, disk_count, settings);
+    const auto compact =
+        compact_minimum(horizontal ? width : height, std::ceil(thickness), horizontal, topology,
+                        text_scale, disk_count, settings, !settings.cpu_squares);
     if (!compact) {
         return {};
     }
@@ -619,10 +637,10 @@ Layout make_layout(float width, float height, Edge edge, const std::vector<Proce
         scale = std::nextafter(scale, 0.0F);
     }
     auto result = arrange(plan, width, height, horizontal, scale, settings.alignment, edge,
-                          processors, settings.cpu_squares);
+                          topology, settings.cpu_squares);
     if (!result.fits) {
         result = arrange(plan, width, height, horizontal, text_scale, settings.alignment, edge,
-                         processors, settings.cpu_squares);
+                         topology, settings.cpu_squares);
     }
     result.temperature_font_size =
         strip_style::temperature_font_size(result.content_scale, text_scale);
@@ -707,8 +725,13 @@ double minimum_thickness(float length, float maximum, Edge edge,
     if (!std::isfinite(maximum) || maximum < 1 || maximum > 10000) {
         return maximum + 1;
     }
+    if (!valid_inputs(horizontal ? length : maximum, horizontal ? maximum : length, processors,
+                      scale, disk_count)) {
+        return maximum + 1;
+    }
+    const auto topology = order_cpu(processors);
     const auto compact =
-        compact_minimum(length, maximum, horizontal, processors, scale, disk_count, settings);
+        compact_minimum(length, maximum, horizontal, topology, scale, disk_count, settings, false);
     return compact ? compact->thickness : static_cast<double>(maximum) + 1;
 }
 std::wstring core_label(const CoreBox &c) {
@@ -764,7 +787,7 @@ MetricView block_metric(const Layout::Block &block, Gauge gauge, const Snapshot 
         missing.unit = gauge_unit(gauge);
         return missing;
     }
-    const auto index = static_cast<std::size_t>(gauge);
+    const auto index = std::to_underlying(gauge);
     return index < snapshot.gauges.size() ? MetricView(snapshot.gauges[index]) : MetricView{};
 }
 float glow_padding_dips(float content_scale, float dpi) {

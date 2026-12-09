@@ -14,9 +14,11 @@ struct AsusTemperatureIo {
     std::function<BOOL(HANDLE, OVERLAPPED *, DWORD *, BOOL)> complete;
     std::function<BOOL(HANDLE, OVERLAPPED *)> cancel;
 };
+using TemperatureClock = std::function<Clock::time_point()>;
 class AsusTemperature {
   public:
-    explicit AsusTemperature(AsusTemperatureIo io = {});
+    explicit AsusTemperature(std::optional<Clock::time_point> &last_attempt,
+                             AsusTemperatureIo io = {});
     ~AsusTemperature();
     AsusTemperature(const AsusTemperature &) = delete;
     AsusTemperature &operator=(const AsusTemperature &) = delete;
@@ -24,6 +26,8 @@ class AsusTemperature {
     // Pausing cancels outstanding I/O; sample() drains it without issuing new requests.
     void set_enabled(bool enabled);
     [[nodiscard]] const TemperatureReading &sample(Clock::time_point now, unsigned interval);
+    [[nodiscard]] const TemperatureReading &sample(const TemperatureClock &clock,
+                                                   unsigned interval);
 
   private:
     struct State;

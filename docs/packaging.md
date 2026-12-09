@@ -1,5 +1,75 @@
 # Packaging and release evidence
 
+## 1.4.0 reviewed candidate
+
+The whole-codebase review package was staged on 2026-12-09 by
+`pwsh -NoProfile -File scripts/package-release.ps1`. Its Release CTest run passed
+all four suites in 6.46 seconds. The staged executable is 1,434,624 bytes and reports
+version 1.4.0, author Vorta. The ZIP contains only that executable, verified byte-for-byte.
+`dumpbin /dependents` and `dumpbin /headers` confirmed Windows-only static imports, x64 GUI,
+CFG, ASLR, DEP, high-entropy VA and an empty delay-import directory. The explicit
+vendor-driver loads still search System32. Evidence is under `out/v140-review/`.
+
+The artifacts are under `out/release/1.4.0/` with `SHA256SUMS.txt`.
+
+| Asset | SHA-256 |
+| --- | --- |
+| Loadbar.exe | `11794bc138edfe1141c32e8429640bdf78063453f9fe115b7afeb3b0d3a5c218` |
+| Loadbar-1.4.0-windows-x64.zip | `0f49a0811e08079d711ba1beb3668f377b8b6d16928ef3a0418e11c8f0fb2a50` |
+
+```powershell
+. ./scripts/enter-dev-shell.ps1
+dumpbin /dependents out/release/1.4.0/Loadbar.exe
+dumpbin /headers out/release/1.4.0/Loadbar.exe
+mt.exe '-inputresource:out/release/1.4.0/Loadbar.exe;#1' '-out:out/v140-review/embedded.manifest'
+rg -n 'LoadLibrary(Ex)?[AW]?\(|GetProcAddress\(|DELAYLOAD|RoGetActivationFactory' src CMakeLists.txt
+Get-FileHash out/release/1.4.0/Loadbar.exe,out/build/windows-x64-release/Loadbar.exe,out/release/1.4.0/Loadbar-1.4.0-windows-x64.zip -Algorithm SHA256
+```
+
+The manifest declares `asInvoker` and `PerMonitorV2`. The build and staged executable hashes
+match. Interactive and standalone execution of this artifact remain pending.
+
+## 1.4.0 publication
+
+The owner requested publication after receiving the review results and the remaining
+validation items. Repackaging the release source passed all four Release CTest suites in
+6.56 seconds. The executable and ZIP hashes matched the reviewed candidate above. The
+separate CPU-temperature investigation stayed local. The outstanding ASan, interactive Windows,
+hardware accuracy, controlled performance and clean-machine checks remain open.
+[GitHub release](https://github.com/Vorta/Loadbar/releases/tag/v1.4.0).
+
+## 1.4.0 initial local candidate
+
+The package built on 2026-12-09 with `pwsh -NoProfile -File scripts/package-release.ps1`.
+Release configure/build and all four CTest suites passed (7.82 s). The staged executable is
+1,414,144 bytes, reports file/product version 1.4.0 and author Vorta, and matches the ZIP's
+sole entry byte-for-byte. The reviewed package has since replaced these local release assets.
+
+| Asset | SHA-256 |
+| --- | --- |
+| Loadbar.exe | `034fc8442ac72d4ef4d9e2731b5e777e8e32ed695e20355d8d3699fb0ded38df` |
+| Loadbar-1.4.0-windows-x64.zip | `281d2b001ef3b27b341e04340c090dbb840d19b2cd55c9b131e4b66a6dd14a99` |
+
+With the pinned developer environment active, the staged executable was inspected with:
+
+```powershell
+dumpbin /dependents out/release/1.4.0/Loadbar.exe
+dumpbin /headers out/release/1.4.0/Loadbar.exe
+mt.exe '-inputresource:out/release/1.4.0/Loadbar.exe;#1' '-out:out/v140-embedded.manifest'
+rg -n 'LoadLibrary(Ex)?[AW]?\(|GetProcAddress\(|DELAYLOAD|RoGetActivationFactory' src CMakeLists.txt
+```
+
+Imports are Windows DLLs and API sets, including Windows display APIs and WinRT activation.
+PE headers confirm x64 Windows GUI, CFG, ASLR, DEP, high-entropy VA and an empty delay-import
+directory. The manifest declares `asInvoker` and `PerMonitorV2`. Explicit DLL loads are
+the existing System32-restricted vendor temperature fallbacks. Release commands use final
+C++23, `/O2` and the static CRT. The PDB remains in the build output.
+
+Logs are `out/v140-package.log`, `out/v140-dependents.log`, `out/v140-headers.log`,
+`out/v140-generated-flags.log` and `out/v140-dynamic-audit.log`. Publication, live sign-in
+validation, hardware accuracy, performance and clean-machine execution are pending.
+[Testing evidence and sign-in procedure](testing.md#sign-in-and-monitor-identity-140).
+
 ## 1.3.1 release artifact
 
 Built on 2026-10-10 in the isolated `out/release-source-1.3.1` checkout with
@@ -237,10 +307,18 @@ clean-machine or driver compatibility.
 pwsh -NoProfile -File scripts/package-release.ps1
 ```
 
-The script configures/builds/tests Release and stages the executable, a single-entry
-`Loadbar-<version>-windows-x64.zip`, and SHA256SUMS.txt under `out/release/<version>/`.
-It reads tested executable version metadata and verifies that the ZIP's Loadbar.exe bytes
-match the loose executable. It performs no Git or publishing operations.
+The script configures, builds, and tests the Release preset, which turns ASan and analysis off.
+It checks the x64 GUI executable's PE mitigations, Windows imports and version, then verifies
+that a single-entry `Loadbar-<version>-windows-x64.zip` contains the exact executable. The import
+list reflects the pinned build. Review any new import before adding it.
+
+The script prepares the executable, ZIP and `SHA256SUMS.txt` under a temporary sibling
+of `out/release/<version>/`. A package lock serializes staging runs. Promotion moves an
+existing directory aside and restores it if the replacement cannot be moved into place.
+A backup left by an interrupted promotion is
+restored when the destination is absent. If the destination and backup both exist, inspect the
+backup before running the script again. Run the isolated rollback regression with
+`pwsh -NoProfile -File scripts/check-package-rollback.ps1`.
 
 Version 1.0.0 is the initial public release at
 [Vorta/Loadbar](https://github.com/Vorta/Loadbar/releases/tag/v1.0.0), using one root commit

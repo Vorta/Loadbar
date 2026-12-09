@@ -10,7 +10,7 @@
 
 namespace loadbar {
 bool gpu_memory_visible(const Snapshot &snapshot) noexcept {
-    const auto &percent = snapshot.gauges[static_cast<std::size_t>(Gauge::gpu_memory)];
+    const auto &percent = snapshot.gauges[std::to_underlying(Gauge::gpu_memory)];
     return snapshot.gpu_memory_capacity > 0 &&
            (percent.status == Status::valid || percent.retained.has_value()) &&
            (snapshot.gpu_memory_bytes.status == Status::valid ||
@@ -29,7 +29,7 @@ void set_physical_memory(Snapshot &snapshot, std::uint64_t total, std::uint64_t 
         percent.detail = L"Invalid physical memory capacity";
     }
     percent.identity = L"physical-memory";
-    snapshot.gauges[static_cast<std::size_t>(Gauge::ram)] = percent;
+    snapshot.gauges[std::to_underlying(Gauge::ram)] = percent;
     snapshot.ram_used_bytes = percent;
     snapshot.ram_used_bytes.unit = Unit::bytes;
     snapshot.ram_used_bytes.value =
@@ -102,8 +102,8 @@ const wchar_t *gauge_name(Gauge gauge) noexcept {
     constexpr const wchar_t *names[]{L"RAM",        L"GPU 3D",     L"GPU decode",
                                      L"GPU memory", L"Net down",   L"Net up",
                                      L"Disk read",  L"Disk write", L"Disk active"};
-    const auto index = static_cast<std::size_t>(gauge);
-    return index < static_cast<std::size_t>(Gauge::count) ? names[index] : L"Unknown";
+    const auto index = std::to_underlying(gauge);
+    return index < std::to_underlying(Gauge::count) ? names[index] : L"Unknown";
 }
 namespace {
 Clock::duration stale_after(unsigned interval_ms) noexcept {
@@ -333,7 +333,7 @@ Metric EngineAggregation::aggregate(const std::vector<EngineSample> &samples, st
         return std::tuple{sample->id.physical, sample->id.engine, sample->id.process};
     };
     std::ranges::sort(selected_, {}, key);
-    std::optional<std::chrono::duration<double>> interval;
+    const auto &observation = selected_.front()->metric;
     const EngineSample *previous{};
     double total{}, busiest{};
     for (const auto *sample : selected_) {
@@ -345,11 +345,10 @@ Metric EngineAggregation::aggregate(const std::vector<EngineSample> &samples, st
         if (metric.status != Status::valid) {
             return metric;
         }
-        if (!std::isfinite(metric.value) || metric.value < 0 || metric.timestamp != now ||
-            (interval && *interval != metric.interval)) {
+        if (!std::isfinite(metric.value) || metric.value < 0 ||
+            metric.timestamp != observation.timestamp || metric.interval != observation.interval) {
             return {0, Status::error, Unit::percent, now, {}, L"Invalid GPU value/interval"};
         }
-        interval = metric.interval;
         if (previous && (previous->id.physical != sample->id.physical ||
                          previous->id.engine != sample->id.engine)) {
             busiest = std::max(busiest, total);
@@ -365,8 +364,8 @@ Metric EngineAggregation::aggregate(const std::vector<EngineSample> &samples, st
     return {busiest,
             Status::valid,
             Unit::percent,
-            now,
-            interval.value_or(std::chrono::duration<double>{}),
+            observation.timestamp,
+            observation.interval,
             busiest > 100 ? L"Raw utilization exceeds 100%; visual fill clipped" : L""};
 }
 Metric memory_percentage(const std::vector<CounterItem> &items, const Device &device,
@@ -410,12 +409,11 @@ Metric memory_percentage(const std::vector<CounterItem> &items, const Device &de
         value->unit = Unit::percent;
         return *value;
     }
-    auto result = percentage(value->value, static_cast<double>(capacity), now);
+    auto result = percentage(value->value, static_cast<double>(capacity), value->timestamp);
     result.interval = value->interval;
     if (used_bytes && result.status == Status::valid) {
         *used_bytes = *value;
         used_bytes->unit = Unit::bytes;
-        used_bytes->timestamp = now;
     }
     return result;
 }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <ranges>
 #include <stdexcept>
 namespace loadbar {
 namespace {
@@ -145,82 +146,113 @@ bool Renderer::temperature_layout_changed(const Snapshot &snapshot, bool enabled
         return (block.temperature.width > 0) != (reading && temperature_visible(*reading));
     });
 }
-bool Renderer::disk_layout_changed(const Snapshot &snapshot, const Settings &settings) const {
-    return !std::ranges::equal(
-        snapshot.disks, layout_disks_, [&](const auto &disk, const auto &cached) {
-            return disk.id == cached.first && disk_visible(disk.id, settings) == cached.second;
-        });
+bool Renderer::sync_disk_indices(const Snapshot &snapshot, const Settings &settings) {
+    if (snapshot.disks.empty() != layout_disk_placeholder_ || snapshot.disks.size() > 1024) {
+        return false;
+    }
+    const auto visible = [&](const DiskReading &disk) { return disk_visible(disk.id, settings); };
+    if (!std::ranges::equal(snapshot.disks | std::views::filter(visible), layout_disks_, {},
+                            &DiskReading::id)) {
+        return false;
+    }
+    // Hidden rows may move while the visible sequence remains the same. Keep every
+    // block bound to its reading without discarding its geometry or text resources.
+    std::size_t source{};
+    for (auto &block : layout_.blocks) {
+        if (block.kind == 3) {
+            while (source < snapshot.disks.size() && !visible(snapshot.disks[source])) {
+                ++source;
+            }
+            block.disk = source++;
+        }
+    }
+    return true;
 }
 bool Renderer::invalidate_changes(HWND window, const Snapshot &previous, const Snapshot &next,
-                                  const Settings &settings) const {
+                                  const Settings &settings, bool hover) {
     const bool topology_changed = !std::ranges::equal(
         previous.processors, next.processors, [](const Processor &a, const Processor &b) {
             return a.id == b.id && a.core == b.core && a.mapped == b.mapped &&
                    a.efficiency_class == b.efficiency_class;
         });
-    if (!target_ || !layout_.fits || topology_changed || disk_layout_changed(next, settings) ||
+    if (topology_changed || !sync_disk_indices(next, settings) ||
         temperature_layout_changed(next, settings.show_temperatures) ||
         layout_cpu_squares_ != settings.cpu_squares ||
         layout_always_readout_ != settings.always_show_readout ||
-        layout_gpu_memory_ != gpu_memory_visible(next) ||
+        layout_gpu_memory_ != (settings.gpu_visible && gpu_memory_visible(next)) ||
         layout_gpu_visible_ != settings.gpu_visible ||
-        layout_network_visible_ != settings.network_visible ||
-        !std::ranges::equal(previous.disks, next.disks,
-                            [](const DiskReading &a, const DiskReading &b) {
-                                return a.id == b.id && a.label == b.label;
-                            }) ||
-        (settings.gpu_visible && (previous.gpu_label != next.gpu_label ||
-                                  previous.gpu_memory_label != next.gpu_memory_label)) ||
-        (settings.network_visible && previous.network_label != next.network_label)) {
+        layout_network_visible_ != settings.network_visible) {
+        invalidate_tooltip_layout();
         InvalidateRect(window, nullptr, FALSE);
         return true;
     }
-    std::vector<bool> changed(layout_.blocks.size());
+    if (!target_ || !layout_.fits || tooltip_layout_pending_) {
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
     const auto now = Clock::now();
     const auto differs = [&](MetricView a, MetricView b) {
         return visual_metric_changed(a, b, now, settings.interval_ms);
     };
-    for (std::size_t i = 0; i < next.processors.size(); ++i) {
-        changed[0] = changed[0] ||
-                     differs(previous.processors[i].utilization, next.processors[i].utilization);
-    }
-    for (std::size_t b = 1; b < layout_.blocks.size(); ++b) {
-        for (auto g : layout_.blocks[b].types) {
-            if (g == Gauge::count) {
-                break;
-            }
-            changed[b] = changed[b] || differs(block_metric(layout_.blocks[b], g, previous),
-                                               block_metric(layout_.blocks[b], g, next));
+    const auto temperature_changed = [&](const Layout::Block &old, const Layout::Block &block) {
+        if (!settings.show_temperatures) {
+            return false;
         }
-    }
-    changed[1] = changed[1] || previous.ram_total_bytes != next.ram_total_bytes ||
-                 differs(previous.ram_used_bytes, next.ram_used_bytes);
-    for (std::size_t b = 0; b < layout_.blocks.size(); ++b) {
-        const auto *before = block_temperature(layout_.blocks[b], previous);
-        const auto *after = block_temperature(layout_.blocks[b], next);
-        if (settings.show_temperatures && before && after && temperature_visible(*after)) {
-            const auto a = presented_metric(before->metric);
-            const auto z = presented_metric(after->metric);
-            changed[b] =
-                changed[b] || !temperature_visible(*before) ||
-                std::round(a.value) != std::round(z.value) ||
-                (!high_contrast_ && temperature_appearance(layout_.blocks[b].kind, a.value) !=
-                                        temperature_appearance(layout_.blocks[b].kind, z.value));
+        const auto *before = block_temperature(old, previous);
+        const auto *after = block_temperature(block, next);
+        if (!after || !temperature_visible(*after)) {
+            return false;
         }
-        if (layout_.blocks[b].kind == 2) {
-            changed[b] = changed[b] || differs(previous.gpu_memory_bytes, next.gpu_memory_bytes) ||
-                         previous.gpu_memory_capacity != next.gpu_memory_capacity;
+        if (!before || !temperature_visible(*before)) {
+            return true;
         }
-    }
-    const float dpi_scale = static_cast<float>(GetDpiForWindow(window)) / 96;
+        const auto a = presented_metric(before->metric);
+        const auto z = presented_metric(after->metric);
+        return std::round(a.value) != std::round(z.value) ||
+               (!high_contrast_ && temperature_appearance(block.kind, a.value) !=
+                                       temperature_appearance(block.kind, z.value));
+    };
+    const bool display_numbers =
+        settings.always_show_readout || (hover && settings.show_hover_info);
+    std::size_t old_disk{};
+    float dpi_scale{};
     bool invalidated{};
     // Include the whole dependent overlay and three-sigma glow; Windows coalesces these regions.
-    for (std::size_t block = 0; block < changed.size(); ++block) {
-        if (!changed[block]) {
+    for (const auto &block : layout_.blocks) {
+        auto old = block;
+        if (block.kind == 3) {
+            while (old_disk < previous.disks.size() &&
+                   !disk_visible(previous.disks[old_disk].id, settings)) {
+                ++old_disk;
+            }
+            old.disk = old_disk++;
+        }
+        bool changed = block.kind == 0 &&
+                       std::ranges::any_of(std::views::zip(previous.processors, next.processors),
+                                           [&](const auto &pair) {
+                                               const auto &[a, b] = pair;
+                                               return differs(a.utilization, b.utilization);
+                                           });
+        for (const auto gauge : block.types) {
+            if (changed || gauge == Gauge::count) {
+                break;
+            }
+            changed = differs(block_metric(old, gauge, previous), block_metric(block, gauge, next));
+        }
+        if (!changed && display_numbers && block.kind == 1) {
+            changed = previous.ram_total_bytes != next.ram_total_bytes ||
+                      differs(previous.ram_used_bytes, next.ram_used_bytes);
+        }
+        if (!changed && display_numbers && block.kind == 2 && layout_gpu_memory_) {
+            changed = differs(previous.gpu_memory_bytes, next.gpu_memory_bytes);
+        }
+        if (!changed && !temperature_changed(old, block)) {
             continue;
         }
-        const auto b = expanded_paint_bounds(layout_.blocks[block].bounds, layout_.content_scale,
-                                             dpi_scale * 96);
+        if (!invalidated) {
+            dpi_scale = static_cast<float>(GetDpiForWindow(window)) / 96;
+        }
+        const auto b = expanded_paint_bounds(block.bounds, layout_.content_scale, dpi_scale * 96);
         const RECT dirty{static_cast<LONG>(std::floor(b.x * dpi_scale)),
                          static_cast<LONG>(std::floor(b.y * dpi_scale)),
                          static_cast<LONG>(std::ceil((b.x + b.width) * dpi_scale)),
@@ -244,7 +276,31 @@ void Renderer::preferences_changed() noexcept {
     temperature_cache_.clear();
     readout_cache_.clear();
 }
+bool Renderer::refresh_system_theme() {
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof(contrast);
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, &contrast, 0)) {
+        return false;
+    }
+    const bool enabled = (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    bool changed = system_high_contrast_.value_or(false) != enabled;
+    if (enabled) {
+        const std::array palette{system_color(COLOR_WINDOW), system_color(COLOR_WINDOWTEXT),
+                                 system_color(COLOR_BTNFACE), system_color(COLOR_HIGHLIGHT)};
+        changed = changed || palette != system_palette_;
+        system_palette_ = palette;
+    }
+    system_high_contrast_ = enabled;
+    return changed;
+}
+void Renderer::invalidate_tooltip_layout() noexcept {
+    // The old layout can still contain indices into a previous snapshot.
+    if (!std::exchange(tooltip_layout_pending_, true)) {
+        ++layout_revision_;
+    }
+}
 void Renderer::discard() noexcept {
+    tooltip_layout_pending_ = true;
     ++layout_revision_;
     brush_.Reset();
     drawing_.Reset();
@@ -309,9 +365,23 @@ HRESULT Renderer::prepare(ID2D1RenderTarget *target, float scale, float temperat
         temperature_size_ = temperature_size;
     }
     high_contrast_ = contrast;
-    background_ = contrast ? system_color(COLOR_WINDOW) : kBackground;
-    foreground_ = contrast ? system_color(COLOR_WINDOWTEXT) : kPrimary;
-    inactive_ = contrast ? system_color(COLOR_BTNFACE) : rgb(0x1A2129);
+    if (contrast) {
+        if (target_.Get() == target) {
+            background_ = system_palette_[0];
+            foreground_ = system_palette_[1];
+            inactive_ = system_palette_[2];
+            highlight_ = system_palette_[3];
+        } else {
+            background_ = system_color(COLOR_WINDOW);
+            foreground_ = system_color(COLOR_WINDOWTEXT);
+            inactive_ = system_color(COLOR_BTNFACE);
+            highlight_ = system_color(COLOR_HIGHLIGHT);
+        }
+    } else {
+        background_ = kBackground;
+        foreground_ = kPrimary;
+        inactive_ = rgb(0x1A2129);
+    }
     return S_OK;
 }
 void Renderer::draw_icon(std::size_t i, Box b, Color color) {
@@ -368,7 +438,7 @@ void Renderer::meter(Box b, Status status, double fraction, Color hue, Color tra
         fill.y = b.y + b.height - fill.height;
     }
     drawing_->PushAxisAlignedClip(rectangle(fill), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    brush_->SetColor(native(high_contrast_ ? system_color(COLOR_HIGHLIGHT) : hue));
+    brush_->SetColor(native(high_contrast_ ? highlight_ : hue));
     drawing_->FillRoundedRectangle(rounded, brush_.Get());
     drawing_->PopAxisAlignedClip();
 }
@@ -508,23 +578,29 @@ void Renderer::glow(Box b, Color hue, float radius, float alpha) {
                               &destination);
     drawing_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 }
-IDWriteTextLayout *Renderer::text_layout(const std::wstring &text, float width, float height,
-                                         unsigned font) {
+const Renderer::TextCache &Renderer::text_layout(const std::wstring &text, float width,
+                                                 float height, unsigned font,
+                                                 DWRITE_TEXT_ALIGNMENT alignment) {
     if (cursor_ >= text_cache_.size()) {
         text_cache_.emplace_back();
     }
-    return text_layout(text_cache_[cursor_++], text, width, height, font);
+    return text_layout(text_cache_[cursor_++], text, width, height, font, alignment);
 }
-IDWriteTextLayout *Renderer::text_layout(TextCache &c, const std::wstring &text, float width,
-                                         float height, unsigned font) {
-    if (!c.layout || c.text != text || c.width != width || c.height != height || c.font != font) {
-        c = {text, width, height, font, {}};
+const Renderer::TextCache &Renderer::text_layout(TextCache &c, const std::wstring &text,
+                                                 float width, float height, unsigned font,
+                                                 DWRITE_TEXT_ALIGNMENT alignment) {
+    if (!c.layout || c.text != text || c.width != width || c.height != height || c.font != font ||
+        c.alignment != alignment) {
+        c = {.text = text, .width = width, .height = height, .font = font, .alignment = alignment};
         if (resource_probe_) {
             checked(resource_probe_(ResourceKind::text, font));
         }
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         checked(write_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
                                          fonts_[font].Get(), width, height, &layout));
+        if (alignment != DWRITE_TEXT_ALIGNMENT_LEADING) {
+            checked(layout->SetTextAlignment(alignment));
+        }
         DWRITE_TEXT_METRICS metrics{};
         checked(layout->GetMetrics(&metrics));
         c.advance = metrics.width;
@@ -545,7 +621,7 @@ IDWriteTextLayout *Renderer::text_layout(TextCache &c, const std::wstring &text,
         }
         c.layout = std::move(layout);
     }
-    return c.layout.Get();
+    return c;
 }
 void Renderer::readout(std::size_t block, const Snapshot &s, const Settings &settings,
                        Clock::time_point now) {
@@ -555,28 +631,43 @@ void Renderer::readout(std::size_t block, const Snapshot &s, const Settings &set
     if (!horizontal(layout_edge_)) {
         box = {0, 0, box.height, box.width};
     }
-    const auto values = component_readout(component.kind, component.disk, s, settings, now);
+    const auto values = component_readout_values(component.kind, component.disk, s, settings, now);
     auto &cache = readout_cache_[block];
-    const float line_height = 11 * content_scale_;
+    if (cache.values != values) {
+        // A failed rebuild can leave partially replaced layouts. Commit inputs last.
+        cache.values.reset();
+        if (resource_probe_) {
+            checked(resource_probe_(ResourceKind::readout, component.kind));
+        }
+        const auto text = component_readout(component.kind, values);
+        const std::array parts{&text.primary, &text.secondary[0], &text.secondary[1]};
+        for (const auto &[index, part] : std::views::enumerate(parts)) {
+            const auto slot = static_cast<std::size_t>(index);
+            cache.visible.at(slot) = !part->text.empty();
+            if (cache.visible.at(slot)) {
+                // Stable width lets neighboring text move without replacing its layout.
+                text_layout(cache.layouts.at(slot), part->text, box.width, 11 * content_scale_,
+                            slot == 0 ? 0 : 1);
+                cache.colors.at(slot) = part->color;
+            }
+        }
+        cache.values = values;
+    }
     const float top = box.y + (box.height - strip_style::kReadoutBand * content_scale_) / 2;
-    const auto draw = [&](const ReadoutPart &part, std::size_t slot, float x, float y,
-                          unsigned font) {
-        if (part.text.empty()) {
+    const auto draw = [&](std::size_t slot, float x, float y) {
+        if (!cache.visible[slot]) {
             return 0.0F;
         }
-        // The column clip owns the final bounds. A stable layout width prevents a
-        // changing memory/read value from recreating the following decode/write text.
-        auto *text = text_layout(cache[slot], part.text, box.width, line_height, font);
-        brush_->SetColor(native(high_contrast_ ? foreground_ : part.color));
-        drawing_->DrawTextLayout({x, y - cache[slot].baseline}, text, brush_.Get(),
+        const auto &text = cache.layouts[slot];
+        brush_->SetColor(native(high_contrast_ ? foreground_ : cache.colors[slot]));
+        drawing_->DrawTextLayout({x, y - text.baseline}, text.layout.Get(), brush_.Get(),
                                  D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        return cache[slot].advance;
+        return text.advance;
     };
-    draw(values.primary, 0, box.x, top + strip_style::kReadoutPrimaryBaseline * content_scale_, 0);
+    draw(0, box.x, top + strip_style::kReadoutPrimaryBaseline * content_scale_);
     const float secondary_y = top + strip_style::kReadoutSecondaryBaseline * content_scale_;
-    const auto advance = draw(values.secondary[0], 1, box.x, secondary_y, 1);
-    draw(values.secondary[1], 2, box.x + advance + (advance > 0 ? 5.4F * content_scale_ : 0),
-         secondary_y, 1);
+    const auto advance = draw(1, box.x, secondary_y);
+    draw(2, box.x + advance + (advance > 0 ? 5.4F * content_scale_ : 0), secondary_y);
 }
 void Renderer::overlay(std::size_t block, const Snapshot &s, const Settings &settings,
                        Clock::time_point now) {
@@ -597,13 +688,14 @@ void Renderer::overlay(std::size_t block, const Snapshot &s, const Settings &set
         brush_->SetColor(native(high_contrast_ ? background_ : rgb(0x0E1116, 0.78F)));
         drawing_->FillRoundedRectangle(
             D2D1::RoundedRect(rectangle(b), 2 * content_scale_, 2 * content_scale_), brush_.Get());
-        auto *text = text_layout(total, b.width, primary_height, 0);
-        checked(text->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER));
-        draw(text, b.x, b.y, kPrimary);
+        const auto &text =
+            text_layout(total, b.width, primary_height, 0, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw(text.layout.Get(), b.x, b.y, kPrimary);
         if (split != std::wstring::npos) {
-            text = text_layout(value.substr(split + 2), b.width, b.height - primary_height, 1);
-            checked(text->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER));
-            draw(text, b.x, b.y + primary_height, kSecondary);
+            const auto &classes =
+                text_layout(value.substr(split + 2), b.width, b.height - primary_height, 1,
+                            DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw(classes.layout.Get(), b.x, b.y + primary_height, kSecondary);
         }
         return;
     }
@@ -611,32 +703,28 @@ void Renderer::overlay(std::size_t block, const Snapshot &s, const Settings &set
         const auto color = gauge_palette(Gauge::ram).text;
         const float available = b.width - 10 * content_scale_;
         const auto full = ram_summary(s, now, settings.interval_ms);
-        auto *text = text_layout(full, 1000 * content_scale_, b.height, 2);
-        DWRITE_TEXT_METRICS measured{};
-        checked(text->GetMetrics(&measured));
-        const bool one_line = measured.width <= available;
-        const float overlay_width = one_line ? measured.width + 10 * content_scale_ : b.width;
+        const auto &text = text_layout(full, 1000 * content_scale_, b.height, 2);
+        const bool one_line = text.advance <= available;
+        const float overlay_width = one_line ? text.advance + 10 * content_scale_ : b.width;
         const float left = b.x + b.width - overlay_width;
         brush_->SetColor(native(high_contrast_ ? background_ : rgb(0x0E1116, 0.85F)));
         drawing_->FillRoundedRectangle(D2D1::RoundedRect({left, b.y, b.x + b.width, b.y + b.height},
                                                          4 * content_scale_, 4 * content_scale_),
                                        brush_.Get());
         if (one_line) {
-            draw(text, left + 5 * content_scale_, b.y, color);
+            draw(text.layout.Get(), left + 5 * content_scale_, b.y, color);
         } else {
             auto capacity = ram_capacity_text(s, now, settings.interval_ms);
-            text = text_layout(capacity, 1000 * content_scale_, b.height / 2, 3);
-            checked(text->GetMetrics(&measured));
-            if (measured.width > available) {
+            if (text_layout(capacity, 1000 * content_scale_, b.height / 2, 3).advance > available) {
                 capacity = L"…"; // Exact capacity is retained in the tooltip and readings list.
             }
-            text = text_layout(capacity, available, b.height / 2, 3);
-            checked(text->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING));
-            draw(text, b.x + 5 * content_scale_, b.y, color);
-            text = text_layout(compact_value(aged_metric(s.gauges[0], now, settings.interval_ms)),
-                               available, b.height / 2, 3);
-            checked(text->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING));
-            draw(text, b.x + 5 * content_scale_, b.y + b.height / 2, color);
+            const auto &capacity_text =
+                text_layout(capacity, available, b.height / 2, 3, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            draw(capacity_text.layout.Get(), b.x + 5 * content_scale_, b.y, color);
+            const auto &percentage =
+                text_layout(compact_value(aged_metric(s.gauges[0], now, settings.interval_ms)),
+                            available, b.height / 2, 3, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            draw(percentage.layout.Get(), b.x + 5 * content_scale_, b.y + b.height / 2, color);
         }
         return;
     }
@@ -645,9 +733,10 @@ void Renderer::overlay(std::size_t block, const Snapshot &s, const Settings &set
         float width{};
         Color color;
     };
-    std::vector<Part> parts;
+    std::array<Part, 3> parts{};
+    std::size_t count{};
     float total{};
-    for (auto gauge : layout_.blocks[block].types) {
+    for (const auto &[index, gauge] : std::views::enumerate(layout_.blocks[block].types)) {
         if (gauge == Gauge::count) {
             break;
         }
@@ -658,23 +747,25 @@ void Renderer::overlay(std::size_t block, const Snapshot &s, const Settings &set
             metric = aged_metric(s.gpu_memory_bytes, now, settings.interval_ms);
         }
         const auto value = compact_value(metric);
-        auto *text = text_layout(value, 1000 * content_scale_, b.height, block == 1 ? 2U : 3U);
-        DWRITE_TEXT_METRICS measured{};
-        checked(text->GetMetrics(&measured));
-        const float added = measured.width + (parts.empty() ? 0 : 5 * content_scale_);
+        const auto &text = text_layout(value, 1000 * content_scale_, b.height, 3);
+        const float added = text.advance + (count == 0 ? 0 : 5 * content_scale_);
         if (total + added + 10 * content_scale_ > b.width) {
-            if (parts.empty()) {
-                text = text_layout(L"…", b.width - 10 * content_scale_, b.height, 3);
-                checked(text->GetMetrics(&measured));
-                parts.push_back({text, measured.width, gauge_palette(gauge).text});
-                total = measured.width;
+            if (count == 0) {
+                const auto &ellipsis =
+                    text_layout(L"…", b.width - 10 * content_scale_, b.height, 3);
+                parts.front() = {ellipsis.layout.Get(), ellipsis.advance,
+                                 gauge_palette(gauge).text};
+                count = 1;
+                total = ellipsis.advance;
             }
             break;
         }
-        parts.push_back({text, measured.width, gauge_palette(gauge).text});
+        parts.at(static_cast<std::size_t>(index)) = {text.layout.Get(), text.advance,
+                                                     gauge_palette(gauge).text};
+        ++count;
         total += added;
     }
-    if (parts.empty()) {
+    if (count == 0) {
         return;
     }
     const float overlay_width = std::min(b.width, total + 10 * content_scale_);
@@ -684,7 +775,7 @@ void Renderer::overlay(std::size_t block, const Snapshot &s, const Settings &set
                                                      3 * content_scale_, 3 * content_scale_),
                                    brush_.Get());
     float x = left + 5 * content_scale_;
-    for (const auto &p : parts) {
+    for (const auto &p : std::span(parts).first(count)) {
         draw(p.text, x, b.y, p.color);
         x += p.width + 5 * content_scale_;
     }
@@ -709,23 +800,25 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
             snapshot.processors, topology_, [](const Processor &p, const auto &cached) {
                 return std::tie(p.core, p.id, p.mapped, p.efficiency_class) == cached;
             });
-        if (disk_layout_changed(snapshot, settings) || topology_changed ||
+        const bool memory_visible = settings.gpu_visible && gpu_memory_visible(snapshot);
+        if (!sync_disk_indices(snapshot, settings) || topology_changed ||
             temperature_layout_changed(snapshot, settings.show_temperatures) ||
             size.width != layout_width_ || size.height != layout_height_ ||
             scale != layout_scale_ || current_dpi != layout_dpi_ || edge != layout_edge_ ||
             settings.alignment != layout_alignment_ ||
             settings.cpu_squares != layout_cpu_squares_ ||
             settings.always_show_readout != layout_always_readout_ ||
-            gpu_memory_visible(snapshot) != layout_gpu_memory_ ||
-            settings.gpu_visible != layout_gpu_visible_ ||
+            memory_visible != layout_gpu_memory_ || settings.gpu_visible != layout_gpu_visible_ ||
             settings.network_visible != layout_network_visible_) {
             layout_ =
                 make_snapshot_layout(size.width, size.height, edge, snapshot, scale, settings);
             layout_disks_.clear();
-            layout_disks_.reserve(snapshot.disks.size());
             for (const auto &disk : snapshot.disks) {
-                layout_disks_.emplace_back(disk.id, disk_visible(disk.id, settings));
+                if (disk_visible(disk.id, settings)) {
+                    layout_disks_.push_back(disk.id);
+                }
             }
+            layout_disk_placeholder_ = snapshot.disks.empty();
             snap_layout(layout_, current_dpi);
             layout_dpi_ = current_dpi;
             topology_.clear();
@@ -740,7 +833,7 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
             layout_alignment_ = settings.alignment;
             layout_gpu_visible_ = settings.gpu_visible;
             layout_cpu_squares_ = settings.cpu_squares;
-            layout_gpu_memory_ = gpu_memory_visible(snapshot);
+            layout_gpu_memory_ = memory_visible;
             layout_network_visible_ = settings.network_visible;
             layout_show_temperatures_ = settings.show_temperatures;
             layout_always_readout_ = settings.always_show_readout;
@@ -757,10 +850,10 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
         begun = true;
         target->Clear(native(background_));
         if (!layout_.fits) {
-            auto *text =
+            const auto &text =
                 text_layout(L"Layout needs more space — open Settings", size.width, size.height, 2);
             brush_->SetColor(native(foreground_));
-            target->DrawTextLayout({0, 0}, text, brush_.Get());
+            target->DrawTextLayout({0, 0}, text.layout.Get(), brush_.Get());
         } else {
             core_readings_.resize(layout_.cores.size());
             block_readings_.resize(layout_.blocks.size());
@@ -770,11 +863,13 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
             if (settings.show_temperatures) {
                 temperature_cache_.resize(layout_.blocks.size());
             }
+            bool cpu_valid{};
             for (std::size_t index = 0; index < layout_.cores.size(); ++index) {
                 const auto &core = layout_.cores[index];
                 const auto m = core_metric(core, snapshot, now, settings.interval_ms);
                 core_readings_[index] = {m.value, 0, m.status, false};
-                if (m.status == Status::valid && m.value > 85) {
+                cpu_valid = cpu_valid || m.status == Status::valid;
+                if (!high_contrast_ && m.status == Status::valid && m.value > 85) {
                     glow(core.label, heat_color(m.value),
                          strip_style::core_radius(core.label.width, core.label.height,
                                                   content_scale_) /
@@ -792,7 +887,8 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
                     const auto m = presented_metric(
                         aged_metric(block_metric(block, g, snapshot), now, settings.interval_ms));
                     auto &reading = block_readings_[index][i];
-                    reading = {m.value, graphic_fraction(g, m), m.status, glows(g, m)};
+                    reading = {m.value, graphic_fraction(g, m), m.status,
+                               !high_contrast_ && glows(g, m)};
                     if (reading.glow) {
                         glow(block.meters[i], gauge_palette(g).hue, 3, 0.55F);
                     }
@@ -839,14 +935,7 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
             }
             for (std::size_t index = 0; index < layout_.blocks.size(); ++index) {
                 const auto &block = layout_.blocks[index];
-                bool valid = false;
-                if (block.kind == 0) {
-                    for (const auto &p : snapshot.processors) {
-                        valid = valid || presented_metric(
-                                             aged_metric(p.utilization, now, settings.interval_ms))
-                                                 .status == Status::valid;
-                    }
-                }
+                bool valid = block.kind == 0 && cpu_valid;
                 for (std::size_t i = 0; i < block.types.size(); ++i) {
                     const auto g = block.types[i];
                     if (g == Gauge::count) {
@@ -877,14 +966,17 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
                         glow(block.icon, hue, 3, appearance.glow_alpha);
                     }
                     const auto &box = block.temperature;
-                    const auto rounded = std::round(value);
+                    const auto rounded = static_cast<int>(std::round(value));
                     auto &cached = temperature_cache_[index];
-                    auto *text =
-                        text_layout(cached, std::format(L"{:.0f}°C", rounded == 0 ? 0.0 : rounded),
-                                    box.width, box.height, 4);
+                    if (!cached.layout || cached.temperature != rounded) {
+                        text_layout(cached, std::format(L"{}°C", rounded), box.width, box.height,
+                                    4);
+                        cached.temperature = rounded;
+                    }
                     const float y = box.y + (horizontal ? cached.temperature_bottom_adjustment : 0);
                     brush_->SetColor(native(hue));
-                    target->DrawTextLayout({box.x + cached.temperature_x, y}, text, brush_.Get());
+                    target->DrawTextLayout({box.x + cached.temperature_x, y}, cached.layout.Get(),
+                                           brush_.Get());
                     valid = true;
                 }
                 if (!valid) {
@@ -907,9 +999,7 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
             }
         }
         brush_->SetColor(native(high_contrast_ ? foreground_ : kBorder));
-        float dpi{}, dy{};
-        target->GetDpi(&dpi, &dy);
-        const float pixel = 96 / dpi;
+        const float pixel = 96 / current_dpi;
         if (horizontal) {
             target->FillRectangle({0, 0, size.width, pixel}, brush_.Get());
             target->FillRectangle({0, size.height - pixel, size.width, size.height}, brush_.Get());
@@ -923,6 +1013,8 @@ HRESULT Renderer::render_to(ID2D1RenderTarget *target, const Snapshot &snapshot,
         begun = false;
         if (FAILED(result)) {
             discard();
+        } else {
+            tooltip_layout_pending_ = false;
         }
         return result;
     } catch (const GraphicsFailure &failure) {
@@ -966,11 +1058,7 @@ HRESULT Renderer::paint(HWND window, const Snapshot &snapshot, const Settings &s
     const float dpi = static_cast<float>(GetDpiForWindow(window));
     target_->SetDpi(dpi, dpi);
     if (!system_high_contrast_) {
-        HIGHCONTRASTW contrast{};
-        contrast.cbSize = sizeof(contrast);
-        if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0)) {
-            system_high_contrast_ = (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
-        }
+        static_cast<void>(refresh_system_theme());
     }
     // Keep a local reference: failure recovery may release the member while finishing a draw.
     const auto target = target_;
@@ -978,6 +1066,9 @@ HRESULT Renderer::paint(HWND window, const Snapshot &snapshot, const Settings &s
                      system_high_contrast_.value_or(false), Clock::now());
 }
 std::size_t Renderer::tooltip_target(float x, float y) const noexcept {
+    if (tooltip_layout_pending_) {
+        return 0;
+    }
     const auto contains = [=](Box b) {
         return x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height;
     };
@@ -995,7 +1086,8 @@ std::size_t Renderer::tooltip_target(float x, float y) const noexcept {
 }
 std::wstring Renderer::tooltip(float x, float y, const Snapshot &snapshot,
                                const Settings &settings) const {
-    return settings.show_tooltips ? metric_tooltip(layout_, x, y, snapshot, settings, Clock::now())
-                                  : L"";
+    return settings.show_tooltips && !tooltip_layout_pending_
+               ? metric_tooltip(layout_, x, y, snapshot, settings, Clock::now())
+               : L"";
 }
 } // namespace loadbar

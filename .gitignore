@@ -33,6 +33,7 @@
 
 # Loadbar build and local tooling
 /out/
+/.devspace/
 /.vs/
 /CMakeUserPresets.json
 *.vcxproj*

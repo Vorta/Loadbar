@@ -42,10 +42,12 @@ struct AsusTemperature::State {
     std::array<std::byte, 16> output{};
     TemperatureReading reading;
     Clock::time_point next{}, started{};
+    std::optional<Clock::time_point> &last_attempt;
     unsigned failures{};
     bool pending{}, cancelled{}, restart{};
     bool enabled{true};
-    explicit State(AsusTemperatureIo functions) : io(std::move(functions)) {}
+    State(std::optional<Clock::time_point> &attempt, AsusTemperatureIo functions)
+        : io(std::move(functions)), last_attempt(attempt) {}
     ~State() {
         if (pending) {
             cancel();
@@ -83,7 +85,8 @@ struct AsusTemperature::State {
         next = now + std::chrono::milliseconds(std::max(interval, delay));
     }
 };
-AsusTemperature::AsusTemperature(AsusTemperatureIo io) {
+AsusTemperature::AsusTemperature(std::optional<Clock::time_point> &last_attempt,
+                                 AsusTemperatureIo io) {
     if (!io.open) {
         io.open = [] {
             return CreateFileW(L"\\\\.\\ATKACPI", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -99,7 +102,7 @@ AsusTemperature::AsusTemperature(AsusTemperatureIo io) {
     if (!io.cancel) {
         io.cancel = CancelIoEx;
     }
-    state_ = std::make_unique<State>(std::move(io));
+    state_ = std::make_unique<State>(last_attempt, std::move(io));
 }
 AsusTemperature::~AsusTemperature() = default;
 void AsusTemperature::set_enabled(bool enabled) {
@@ -122,12 +125,17 @@ void AsusTemperature::reset() {
     }
 }
 const TemperatureReading &AsusTemperature::sample(Clock::time_point now, unsigned interval) {
+    return sample([now] { return now; }, interval);
+}
+const TemperatureReading &AsusTemperature::sample(const TemperatureClock &clock,
+                                                  unsigned interval) {
     auto &s = *state_;
     interval = std::max(1000U, interval);
     if (s.pending) {
         DWORD bytes{};
         const bool complete = s.io.complete(s.handle.get(), &s.overlap, &bytes, FALSE) != FALSE;
         const auto code = complete ? ERROR_SUCCESS : GetLastError();
+        const auto now = clock();
         if (complete || code != ERROR_IO_INCOMPLETE) {
             if (s.cancelled) {
                 s.pending = false;
@@ -147,25 +155,37 @@ const TemperatureReading &AsusTemperature::sample(Clock::time_point now, unsigne
         }
         return s.reading;
     }
-    if (!s.enabled || now < s.next) {
+    if (!s.enabled) {
         return s.reading;
     }
+    const auto now = clock();
+    const auto last_attempt = s.last_attempt;
+    if (now < s.next ||
+        (last_attempt && now - *last_attempt < std::chrono::milliseconds(interval))) {
+        return s.reading;
+    }
+    // Resetting a handle or its retry policy does not restart the sensor's cadence.
+    s.last_attempt = now;
     s.next = now + std::chrono::seconds(30);
     s.restart = false;
     if (!s.handle) {
         s.handle.reset(s.io.open());
         if (!s.handle) {
             const auto code = GetLastError();
-            s.reading = cpu_failure(now, L"CPU temperature is not available", code);
+            const auto failed_at = clock();
+            s.last_attempt = failed_at;
+            s.reading = cpu_failure(failed_at, L"CPU temperature is not available", code);
             s.failures = std::min(s.failures + 1, 5U);
-            s.schedule(now, interval);
+            s.schedule(failed_at, interval);
             return s.reading;
         }
         s.event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         if (!s.event) {
             const auto code = GetLastError();
-            s.finish(now, 0, code);
-            s.schedule(now, interval);
+            const auto failed_at = clock();
+            s.last_attempt = failed_at;
+            s.finish(failed_at, 0, code);
+            s.schedule(failed_at, interval);
             return s.reading;
         }
     }
@@ -174,22 +194,20 @@ const TemperatureReading &AsusTemperature::sample(Clock::time_point now, unsigne
     ResetEvent(s.event.get());
     s.output.fill({});
     s.cancelled = false;
-    s.started = now;
+    s.last_attempt = s.started = clock();
     DWORD bytes{};
-    if (s.io.query(s.handle.get(), 0x0022240c, s.input.data(), sizeof(s.input), s.output.data(),
-                   sizeof(s.output), &bytes, &s.overlap)) {
-        s.finish(now, bytes, ERROR_SUCCESS);
-        s.schedule(now, interval);
+    const bool complete =
+        s.io.query(s.handle.get(), 0x0022240c, s.input.data(), sizeof(s.input), s.output.data(),
+                   sizeof(s.output), &bytes, &s.overlap) != FALSE;
+    const auto code = complete ? ERROR_SUCCESS : GetLastError();
+    if (code == ERROR_IO_PENDING) {
+        s.pending = true;
+        s.reading.metric.status = Status::warming_up;
+        s.reading.metric.detail = L"ASUS CPU temperature request pending";
     } else {
-        const auto code = GetLastError();
-        if (code == ERROR_IO_PENDING) {
-            s.pending = true;
-            s.reading.metric.status = Status::warming_up;
-            s.reading.metric.detail = L"ASUS CPU temperature request pending";
-        } else {
-            s.finish(now, 0, code);
-            s.schedule(now, interval);
-        }
+        const auto completed_at = clock();
+        s.finish(completed_at, bytes, code);
+        s.schedule(completed_at, interval);
     }
     return s.reading;
 }

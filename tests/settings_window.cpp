@@ -289,7 +289,7 @@ void migration_tests() {
         Settings settings;
         settings.thickness = value;
         check(valid_settings(settings) && decode_settings(encode_settings(settings)) == settings &&
-                  encode_settings(settings).starts_with(L"Loadbar 13 "),
+                  encode_settings(settings).starts_with(L"Loadbar 14 "),
               "Current schema boundaries round trip");
     }
     for (const int version : {1, 2, 3, 4, 5, 6, 7}) {
@@ -321,7 +321,7 @@ void migration_tests() {
             check(decoded.has_value() == expected, "Validate each schema before migrating");
             if (decoded) {
                 check(decoded->thickness == std::round(std::max(40.0, size)) &&
-                          decoded->monitor_id == L"monitor" && decoded->gpu_id == L"gpu" &&
+                          decoded->monitor.path == L"monitor" && decoded->gpu_id == L"gpu" &&
                           decoded->network_id == L"nic" && decoded->edge == Edge::top &&
                           decoded->alignment ==
                               (version == 1 ? Alignment::start : Alignment::center) &&
@@ -348,12 +348,12 @@ void migration_tests() {
     Settings fractional;
     fractional.thickness = 40.25;
     check(!valid_settings(fractional), "New settings reject fractional DIPs");
-    check(!decode_settings(L"Loadbar 13 0 40 1000 \"\" \"\" \"\" 0"), "Reject future schema");
+    check(!decode_settings(L"Loadbar 15 0 40 1000 \"\" \"\" \"\" 0"), "Reject future schema");
 }
 void draft_tests() {
     using namespace loadbar;
     const Settings applied;
-    SettingsDraft draft{{}, 0, 0, L"40.0", L"1000.00"};
+    SettingsDraft draft{.thickness = L"40.0", .interval = L"1000.00"};
     check(!settings_dirty(draft, applied), "Equivalent numbers are clean");
     for (const auto *bad : {L"", L"abc", L"nan", L"inf", L"0", L"39.999", L"40.25", L"639.5",
                             L"640.001", L"1e100", L"40x"}) {
@@ -405,6 +405,7 @@ void draft_tests() {
 } // namespace
 
 namespace loadbar {
+void desktop_startup_tests(HINSTANCE instance);
 // Hidden native controls only: never run(), register an AppBar, start collectors, or save settings.
 struct SettingsWindowTests {
     static void run() {
@@ -422,11 +423,11 @@ struct SettingsWindowTests {
         }
         {
             struct TrayCalls {
-                std::array<std::pair<DWORD, NOTIFYICONDATAW>, 7> requests{};
+                std::array<std::pair<DWORD, NOTIFYICONDATAW>, 5> requests{};
                 std::size_t count{};
             } tray;
             struct TooltipCalls {
-                unsigned pops{}, activations{};
+                unsigned pops{}, activations{}, text_updates{};
                 bool active{};
             } tooltip_calls;
             const auto application = std::make_unique<Application>(instance);
@@ -437,11 +438,13 @@ struct SettingsWindowTests {
             if (!app.window_) {
                 throw std::runtime_error("Create hidden owner");
             }
-            app.tooltip_ = CreateWindowExW(0, TOOLTIPS_CLASSW, nullptr, WS_POPUP, 0, 0, 1, 1,
-                                           app.window_, nullptr, instance, nullptr);
+            app.create_tooltip();
             if (!app.tooltip_) {
                 throw std::runtime_error("Create hidden tooltip");
             }
+            check((static_cast<DWORD>(GetWindowLongPtrW(app.tooltip_, GWL_STYLE)) &
+                   static_cast<DWORD>(TTS_NOPREFIX)) != 0,
+                  "Native tooltip preserves ampersands and tabs in device labels");
             check(SetWindowSubclass(
                       app.tooltip_,
                       [](HWND window, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR,
@@ -452,11 +455,77 @@ struct SettingsWindowTests {
                           } else if (message == TTM_ACTIVATE) {
                               ++calls.activations;
                               calls.active = wparam != 0;
+                          } else if (message == TTM_UPDATETIPTEXTW) {
+                              ++calls.text_updates;
                           }
                           return DefSubclassProc(window, message, wparam, lparam);
                       },
                       1, reinterpret_cast<DWORD_PTR>(&tooltip_calls)) != FALSE,
                   "Observe tooltip messages without displaying it");
+            app.update_tooltip_activation();
+            check(tooltip_calls.activations == 0 && !app.tooltip_active_,
+                  "A tooltip waits for the first drawn layout");
+            check(SUCCEEDED(app.renderer_.paint(app.window_, app.snapshot_, app.settings_,
+                                                Edge::top, false, 1)),
+                  "Render the hidden owner to establish tooltip geometry");
+            app.update_tooltip_activation();
+            check(tooltip_calls.activations == 1 && tooltip_calls.active,
+                  "The drawn layout enables tooltips");
+            app.bar_visible_ = [](HWND) -> BOOL { return TRUE; };
+            app.read_tooltip_cursor_ = [](POINT *point) -> BOOL {
+                *point = {0, 0}; // Inside the hidden 1x1 owner; leaves the real cursor alone.
+                return TRUE;
+            };
+            app.hovered_ = true;
+            auto &ram = app.snapshot_.gauges[std::to_underlying(Gauge::ram)];
+            ram.status = Status::error;
+            ram.retained = ObservedValue{42, Clock::now() - std::chrono::seconds(2)};
+            const auto notify = [&](UINT code) {
+                NMHDR notice{app.tooltip_, reinterpret_cast<UINT_PTR>(app.window_), code};
+                SendMessageW(app.window_, WM_NOTIFY, notice.idFrom,
+                             reinterpret_cast<LPARAM>(&notice));
+            };
+            const auto native_text = [&] {
+                std::array<wchar_t, 1024> buffer{};
+                TOOLINFOW tool{.cbSize = sizeof(TOOLINFOW),
+                               .hwnd = app.window_,
+                               .uId = reinterpret_cast<UINT_PTR>(app.window_),
+                               .lpszText = buffer.data()};
+                SendMessageW(app.tooltip_, TTM_GETTEXTW, buffer.size(),
+                             reinterpret_cast<LPARAM>(&tool));
+                return std::wstring(buffer.data());
+            };
+            app.update_tooltip();
+            app.schedule_refresh();
+            check(app.tooltip_text_buffer_.empty() && !app.refresh_deadline_,
+                  "A stationary mouse with no popup starts no tooltip work");
+            check(!native_text().empty() && tooltip_calls.text_updates == 0,
+                  "Native tooltip text request resolves current content before first show");
+            notify(static_cast<UINT>(TTN_SHOW));
+            check(app.tooltip_shown_ && app.refresh_deadline_.has_value(),
+                  "Showing the tooltip enables retained age refresh");
+            app.update_tooltip();
+            check(tooltip_calls.text_updates == 0, "An unchanged visible tooltip needs no redraw");
+            app.fallback_ = true;
+            ++app.observation_revision_;
+            app.update_tooltip();
+            check(tooltip_calls.text_updates == 1 && native_text().contains(L"Preferred monitor"),
+                  "A visible tooltip refreshes when its content changes");
+            notify(static_cast<UINT>(TTN_POP));
+            app.fallback_ = false;
+            ++app.observation_revision_;
+            app.update_tooltip();
+            app.schedule_refresh();
+            check(app.hovered_ && !app.tooltip_shown_ && !app.refresh_deadline_ &&
+                      tooltip_calls.text_updates == 1 &&
+                      app.tooltip_text_buffer_.contains(L"Preferred monitor"),
+                  "Native auto-pop stops refresh while the pointer stays on the bar");
+            check(!native_text().contains(L"Preferred monitor"),
+                  "The next native text request gets the newest readings after auto-pop");
+            app.hovered_ = false;
+            app.bar_visible_ = &IsWindowVisible;
+            app.read_tooltip_cursor_ = &GetCursorPos;
+            app.snapshot_ = {};
             for (const bool hover : {false, true}) {
                 for (const bool tips : {false, true}) {
                     app.settings_.show_hover_info = hover;
@@ -467,7 +536,7 @@ struct SettingsWindowTests {
                     const auto activations = tooltip_calls.activations;
                     app.update_tooltip_activation();
                     check(
-                        tooltip_calls.pops == pops + 1 &&
+                        tooltip_calls.pops == pops + (tips ? 0U : 1U) &&
                             tooltip_calls.activations == activations + 1 &&
                             tooltip_calls.active == tips &&
                             !app.tooltip_cache_.fresh(cached, Clock::now()),
@@ -475,6 +544,10 @@ struct SettingsWindowTests {
                     check(!IsWindowVisible(app.tooltip_), "Tooltip test stays offscreen");
                 }
             }
+            app.renderer_.invalidate_tooltip_layout();
+            app.update_tooltip_activation();
+            check(!tooltip_calls.active && !IsWindowVisible(app.tooltip_),
+                  "An obsolete layout suppresses the native tooltip until repaint");
             DestroyWindow(app.tooltip_);
             app.tooltip_ = nullptr;
             app.settings_ = {};
@@ -505,16 +578,15 @@ struct SettingsWindowTests {
                 calls->requests[calls->count++] = {operation, *data};
                 return TRUE;
             };
-            check(app.add_tray() && app.add_tray(), "Record initial tray add and update");
+            check(app.add_tray() && app.add_tray(), "Record one initial tray add");
             app.tray_added_ = false; // Explorer restart forgets the previous registration.
             check(app.add_tray(), "Record tray restoration after Shell restart");
             app.remove_tray();
-            check(tray.count == 7, "Each tray registration selects version 4, followed by removal");
-            for (std::size_t i = 0; i < 6; i += 2) {
+            check(tray.count == 5, "Each tray registration selects version 4, followed by removal");
+            for (std::size_t i = 0; i < 4; i += 2) {
                 const auto &[operation, data] = tray.requests[i];
                 constexpr DWORD tooltip_flags = NIF_TIP | NIF_SHOWTIP;
-                check(operation == static_cast<DWORD>(i == 2 ? NIM_MODIFY : NIM_ADD),
-                      "Tray add/update sequence");
+                check(operation == NIM_ADD, "Tray add sequence");
                 check(data.cbSize == sizeof(data) && data.hWnd == app.window_ && data.uID == 1 &&
                           (data.uFlags & tooltip_flags) == tooltip_flags &&
                           std::wstring_view(data.szTip) == L"Loadbar — Settings and Exit",
@@ -530,7 +602,7 @@ struct SettingsWindowTests {
             unsigned invalidations{};
             check(SetPropW(app.window_, L"Loadbar.TestResize", &invalidations) != FALSE,
                   "Install hidden resize observation");
-            app.resize_invalidate_ = [](HWND window, const RECT *area, BOOL erase) -> BOOL {
+            app.invalidate_bar_ = [](HWND window, const RECT *area, BOOL erase) -> BOOL {
                 auto *count = static_cast<unsigned *>(GetPropW(window, L"Loadbar.TestResize"));
                 if (count && !area && !erase) {
                     ++*count;
@@ -551,7 +623,7 @@ struct SettingsWindowTests {
             SendMessageW(app.window_, WM_SIZE, SIZE_MINIMIZED, 0);
             check(invalidations == previous, "Minimized bar does not request a paint");
             RemovePropW(app.window_, L"Loadbar.TestResize");
-            app.resize_invalidate_ = &InvalidateRect;
+            app.invalidate_bar_ = &InvalidateRect;
             app.create_settings();
             app.populate_settings();
             app.layout_settings();
@@ -578,6 +650,39 @@ struct SettingsWindowTests {
                   "Summary block removed; notice belongs only to footer");
             check((static_cast<ULONG_PTR>(GetWindowLongPtrW(status, GWL_STYLE)) & WS_VISIBLE) == 0,
                   "Healthy footer starts hidden");
+            // Exercise the readings refresh as if Settings were open, keeping its HWND hidden.
+            app.readings_visible_ = [](HWND) -> BOOL { return TRUE; };
+            const auto readings = GetDlgItem(app.settings_content_, kDetailsControl);
+            const auto failure_case = [&](bool obsolete) {
+                app.snapshot_.network_label = L"Current selection";
+                app.update_details();
+                Delivery pending;
+                pending.snapshot.generation =
+                    obsolete ? app.expected_generation_ - 1 : app.expected_generation_;
+                pending.snapshot.network_label = L"Last accepted selection";
+                pending.worker_id = app.worker_id_;
+                app.delivery_.publish(std::move(pending), [] { return false; });
+                SendMessageW(app.window_, WM_APP + 4, static_cast<WPARAM>(app.worker_id_), 0);
+                bool refreshed = false;
+                for (int row = 0; row < ListView_GetItemCount(readings); ++row) {
+                    wchar_t value[256]{};
+                    ListView_GetItemText(readings, row, 1, value,
+                                         static_cast<int>(std::size(value)));
+                    std::wstring_view description{value};
+                    const auto selection =
+                        obsolete ? L"Current selection" : L"Last accepted selection";
+                    refreshed |= description.contains(selection) &&
+                                 description.contains(L"Sampling worker stopped");
+                }
+                check(refreshed && !app.refresh_deadline_ && app.recovery_.sampling,
+                      "Terminal delivery refreshes open readings with only the active generation");
+                app.recovery_ = {};
+                app.snapshot_ = {};
+                app.update_settings_status();
+            };
+            failure_case(false);
+            failure_case(true);
+            app.readings_visible_ = &IsWindowVisible;
             // Query the real color handler with an offscreen DC, without painting the desktop.
             const auto dc = CreateCompatibleDC(nullptr);
             if (!dc) {
@@ -682,7 +787,11 @@ struct SettingsWindowTests {
             }
             for (const int index : {0, 1, 2, 3, 6}) {
                 if (index < 3) {
-                    app.choice_ids_[static_cast<std::size_t>(index)].push_back(L"test-device");
+                    if (index == 0) {
+                        app.monitor_choices_.push_back({L"test-device", L""});
+                    } else {
+                        app.choice_ids_[static_cast<std::size_t>(index)].push_back(L"test-device");
+                    }
                     SendMessageW(field(index), CB_ADDSTRING, 0,
                                  reinterpret_cast<LPARAM>(L"Test device"));
                 }
@@ -734,6 +843,38 @@ struct SettingsWindowTests {
                 app.settings_ = applied_before_hide;
                 app.cancel_settings();
                 check(!app.settings_dirty_, "Cancel restores committed visible selection");
+            }
+
+            {
+                const auto original_catalog = app.catalog_;
+                auto catalog = std::make_shared<Catalog>(*original_catalog);
+                catalog->gpus = {{DeviceKind::gpu, L"gpu-b", L"Same graphics adapter", 2},
+                                 {DeviceKind::gpu, L"gpu-a", L"Same graphics adapter", 1}};
+                app.catalog_ = catalog;
+                app.populate_devices(false);
+                const auto gpu_combo = field(1);
+                const auto label_at = [&](int row) {
+                    const auto length = SendMessageW(gpu_combo, CB_GETLBTEXTLEN, row, 0);
+                    check(length >= 0, "GPU combo row exists");
+                    std::wstring label(static_cast<std::size_t>(length) + 1, L'\0');
+                    check(SendMessageW(gpu_combo, CB_GETLBTEXT, row,
+                                       reinterpret_cast<LPARAM>(label.data())) == length,
+                          "GPU combo label can be read");
+                    label.resize(static_cast<std::size_t>(length));
+                    return label;
+                };
+                check(label_at(2) == L"Same graphics adapter (adapter 2)" &&
+                          label_at(3) == L"Same graphics adapter (adapter 1)",
+                      "Same-model adapter choices have deterministic distinct labels");
+                SendMessageW(gpu_combo, CB_SETCURSEL, 2, 0);
+                catalog->gpus[1].id = L"gpu-b";
+                app.populate_devices(false);
+                check(SendMessageW(gpu_combo, CB_GETCOUNT, 0, 0) == 3 &&
+                          label_at(2) == L"Saved selection — ambiguous identity" &&
+                          app.settings_draft().device_ids[0] == L"gpu-b",
+                      "An ambiguous identity has no selectable adapter row and retains the draft");
+                app.catalog_ = original_catalog;
+                app.cancel_settings();
             }
 
             {
@@ -831,8 +972,10 @@ struct SettingsWindowTests {
             }
 
             const auto catalog_before = app.catalog_;
-            const Monitor display_a{L"display-a", L"Display A", {0, 0, 1920, 1080}, 96, true};
-            Monitor display_b{L"display-b", L"Display B", {-1080, 0, 0, 1920}, 144, false};
+            const Monitor display_a{
+                {L"display-a", L"id-a"}, L"Display A", {0, 0, 1920, 1080}, 96, true};
+            Monitor display_b{
+                {L"display-b", L"id-b"}, L"Display B", {-1080, 0, 0, 1920}, 144, false};
             app.update_monitors({display_a});
             SetWindowTextW(field(4), L"60");
             SetWindowTextW(field(5), L"1250");
@@ -840,7 +983,7 @@ struct SettingsWindowTests {
             app.update_settings_actions();
             const auto draft_before = settings_from_draft(app.settings_draft());
             app.update_monitors({display_b, display_a});
-            check(app.catalog_ == catalog_before && app.choice_ids_[0].size() == 3 &&
+            check(app.catalog_ == catalog_before && app.monitor_choices_.size() == 3 &&
                       settings_from_draft(app.settings_draft()) == draft_before &&
                       app.settings_dirty_,
                   "Monitor-only arrival/reorder updates choices and preserves draft");
@@ -848,20 +991,28 @@ struct SettingsWindowTests {
             display_b.bounds = {-1920, 0, 0, 1080};
             display_b.primary = true;
             app.update_monitors({display_b});
-            check(app.choice_ids_[0].back() == display_a.id &&
+            check(app.monitor_choices_.back() == display_a.identity &&
                       settings_from_draft(app.settings_draft()) == draft_before,
                   "Disconnected draft selection stays resolvable as a disconnected choice");
             wchar_t monitor_text[128]{};
             SendMessageW(field(0), CB_GETLBTEXT, 1, reinterpret_cast<LPARAM>(monitor_text));
             check(std::wstring_view(monitor_text) == display_b.label,
                   "Rotation/primary label refreshes without a telemetry catalog change");
+            auto identity_changed = display_a;
+            identity_changed.identity.stable_id = L"connector-specific-id";
+            app.update_monitors({identity_changed, display_b});
+            SendMessageW(field(0), CB_GETLBTEXT, 3, reinterpret_cast<LPARAM>(monitor_text));
+            check(std::wstring_view(monitor_text).contains(L"select the display again") &&
+                      app.monitor_choices_[1] == identity_changed.identity &&
+                      settings_from_draft(app.settings_draft()) == draft_before,
+                  "A contradictory stable ID keeps the old draft and exposes explicit reselection");
             app.update_monitors({display_a, display_b});
-            check(app.choice_ids_[0].size() == 3 &&
+            check(app.monitor_choices_.size() == 3 &&
                       settings_from_draft(app.settings_draft()) == draft_before,
                   "Reconnected selection uses its real entry without duplicates");
             app.update_monitors({});
             check(settings_from_draft(app.settings_draft()) == draft_before &&
-                      app.choice_ids_[0].size() == 2,
+                      app.monitor_choices_.size() == 2,
                   "Empty display enumeration preserves the current draft");
             app.cancel_settings();
             check(!app.settings_dirty_,
@@ -960,6 +1111,31 @@ struct SettingsWindowTests {
                   "Scrolling content leaves native footer fixed");
             app.ensure_visible(field(0));
             check(app.scroll_ < 30, "Keyboard focus can reveal first field");
+            const auto wheel = [&](short delta) {
+                SendMessageW(app.settings_content_, WM_MOUSEWHEEL,
+                             MAKEWPARAM(0, static_cast<WORD>(delta)), 0);
+            };
+            const auto top = app.scroll_;
+            for (int i = 0; i < 3; ++i) {
+                wheel(-30);
+            }
+            const auto pending = app.wheel_delta_;
+            check(app.scroll_ == top && pending == -90,
+                  "Fine wheel events accumulate without redundant layout");
+            wheel(-30);
+            const auto fine = app.scroll_;
+            wheel(120);
+            check(app.scroll_ == top && app.wheel_delta_ == 0,
+                  "Opposite full detent reverses accumulated scrolling");
+            wheel(-120);
+            check(app.scroll_ == fine && app.wheel_delta_ == 0,
+                  "Four fine deltas scroll as far as a full detent");
+            SendMessageW(app.settings_content_, WM_VSCROLL, SB_TOP, 0);
+            for (int i = 0; i < 4; ++i) {
+                wheel(30);
+            }
+            check(app.scroll_ == 0 && app.wheel_delta_ == 0,
+                  "Fractional scroll respects the top edge");
             SendMessageW(app.settings_content_, WM_UPDATEUISTATE,
                          MAKEWPARAM(UIS_SET, UISF_HIDEACCEL | UISF_HIDEFOCUS), 0);
             app.text_scale_ = 2;
@@ -1071,6 +1247,7 @@ struct SettingsWindowTests {
             app.tray_added_ = false; // No real tray icon was registered by this test.
             check(!IsWindowVisible(app.settings_window_), "Window stayed hidden throughout tests");
         }
+        desktop_startup_tests(instance);
         MSG message{};
         PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
         for (const auto *name : {L"Loadbar.Bar", L"Loadbar.Settings", L"Loadbar.SettingsContent"}) {

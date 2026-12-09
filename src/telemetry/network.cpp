@@ -19,23 +19,27 @@ Result<InterfaceCounters> read_interface(std::uint64_t luid) {
     if (code != NO_ERROR) {
         return std::unexpected(Error{L"GetIfEntry2", code});
     }
-    return InterfaceCounters{row.InOctets, row.OutOctets, row.OperStatus == IfOperStatusUp};
+    return InterfaceCounters{row.InOctets, row.OutOctets, row.InterfaceGuid,
+                             row.OperStatus == IfOperStatusUp};
 }
-Result<std::array<Metric, 2>> NetworkProvider::sample(std::uint64_t luid) {
-    if (luid_ != luid) {
+Result<std::array<Metric, 2>> NetworkProvider::sample(const InterfaceBinding &binding) {
+    if (interface_ != binding) {
         reset();
-        luid_ = luid;
+        interface_ = binding;
     }
     if (last_error_ && now_() < retry_) {
         return std::unexpected(*last_error_);
     }
-    const auto counters = reader_(luid);
+    auto counters = reader_(binding.luid);
     // Timestamp the completed observation, not the start of unrelated CPU/disk collection.
     const auto observed = now_();
+    if (counters && counters->guid != binding.guid) {
+        counters = std::unexpected(Error{L"GetIfEntry2 interface identity changed", ERROR_RETRY});
+    }
     if (!counters) {
         download_.reset();
         upload_.reset();
-        last_error_ = counters.error();
+        last_error_ = std::move(counters.error());
         retry_ = observed + std::chrono::seconds(delay_);
         delay_ = std::min(delay_ * 2, 30U);
         return std::unexpected(*last_error_);
@@ -56,7 +60,7 @@ Result<std::array<Metric, 2>> NetworkProvider::sample(std::uint64_t luid) {
 void NetworkProvider::reset() noexcept {
     download_.reset();
     upload_.reset();
-    luid_.reset();
+    interface_.reset();
     last_error_.reset();
     retry_ = {};
     delay_ = 1;

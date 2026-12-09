@@ -47,8 +47,11 @@ class PdhQuery {
     PdhQuery(const PdhQuery &) = delete;
     PdhQuery &operator=(const PdhQuery &) = delete;
     Result<void> open(const std::vector<std::wstring> &paths);
-    Result<void> collect(Clock::time_point now);
-    Result<void> array(std::size_t index, Unit unit, std::vector<CounterItem> &result);
+    Result<void> collect(decltype(&PdhCollectQueryData) read = &PdhCollectQueryData,
+                         decltype(&Clock::now) clock = &Clock::now);
+    Result<void>
+    array(std::size_t index, Unit unit, std::vector<CounterItem> &result,
+          decltype(&PdhGetFormattedCounterArrayW) read = &PdhGetFormattedCounterArrayW);
     void reset() noexcept;
     void deactivate() noexcept;
 

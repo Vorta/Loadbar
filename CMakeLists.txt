@@ -2,43 +2,102 @@ cmake_minimum_required(VERSION 4.2)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_USER_MAKE_RULES_OVERRIDE_CXX "${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_standard.cmake")
-project(Loadbar VERSION 1.3.1 LANGUAGES CXX RC)
+project(Loadbar VERSION 1.4.0 LANGUAGES CXX RC)
 configure_file(resources/loadbar_version.h.in generated/loadbar_version.h @ONLY)
 
-if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     message(FATAL_ERROR "Loadbar requires Windows and the pinned x64 MSVC developer environment")
 endif()
-if(NOT CMAKE_VERSION VERSION_EQUAL "4.4.4")
-    message(FATAL_ERROR "The tested CMake pin is 4.4.4")
+if(NOT CMAKE_VERSION STREQUAL "4.3.1-msvc1")
+    message(FATAL_ERROR "Use the pinned Visual Studio CMake via scripts/enter-dev-shell.ps1")
 endif()
-if(NOT "$ENV{WindowsSDKVersion}" MATCHES "^10\\.0\\.28000\\.0")
+if(NOT "$ENV{WindowsSDKVersion}" MATCHES "^10\\.0\\.28000\\.0[\\\\/]?$")
     message(FATAL_ERROR "Select Windows SDK 10.0.28000.0 using scripts/enter-dev-shell.ps1")
+endif()
+if(CMAKE_GENERATOR MATCHES "^Ninja")
+    execute_process(COMMAND "${CMAKE_MAKE_PROGRAM}" --version
+        RESULT_VARIABLE ninja_status OUTPUT_VARIABLE ninja_version OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(NOT ninja_status EQUAL 0 OR NOT ninja_version STREQUAL "1.13.2")
+        message(FATAL_ERROR "The tested Ninja pin is 1.13.2")
+    endif()
 endif()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
 set(CMAKE_CXX_EXTENSIONS NO)
+# No target uses modules. Keep the compilation database independent of a prior build.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(LOADBAR_ASAN "Instrument all project objects with MSVC ASan" OFF)
 option(LOADBAR_ANALYZE "Run MSVC native analysis during compilation" OFF)
 
 include(CheckCXXSourceCompiles)
-check_cxx_source_compiles("#include <expected>
-#include <thread>
-#include <condition_variable>
-#include <format>
+check_cxx_source_compiles([=[
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <condition_variable>
+#include <expected>
+#include <format>
+#include <mutex>
+#include <ranges>
+#include <string>
+#include <thread>
+#include <utility>
+
+static_assert(_MSVC_LANG >= 202302L);
+enum class Choice { selected = 42 };
 int main() {
- std::expected<int, int> value(42);
- auto text = std::format(\"{}\", *value);
- std::mutex mutex; std::condition_variable_any changed;
- std::jthread worker([&](std::stop_token token) {
-  std::unique_lock lock(mutex);
-  changed.wait_for(lock, token, std::chrono::milliseconds(1), [] { return false; });
- });
- return text.empty();
-}" LOADBAR_REQUIRED_FEATURES)
-if(NOT LOADBAR_REQUIRED_FEATURES)
+    auto value = std::expected<void, int>{}.and_then([] {
+        return std::expected<int, int>{std::to_underlying(Choice::selected)};
+    });
+    const auto text = std::format("{}", *value);
+    std::wstring buffer;
+    buffer.resize_and_overwrite(1, [](wchar_t *data, std::size_t) noexcept {
+        data[0] = L'A';
+        return std::size_t{1};
+    });
+    const std::array values{42};
+    for (auto [index, item] : std::views::enumerate(values)) {
+        if (index != 0 || item != *value) {
+            return 1;
+        }
+    }
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::jthread worker([&](std::stop_token token) {
+        std::unique_lock lock(mutex);
+        changed.wait_for(lock, token, std::chrono::milliseconds(1), [] { return false; });
+    });
+    return text != "42" || !buffer.contains(L'A') || !std::ranges::contains(values, *value);
+}
+]=] LOADBAR_FINAL_CXX23_FEATURES)
+if(NOT LOADBAR_FINAL_CXX23_FEATURES)
     message(FATAL_ERROR "Required compiler/STL features failed")
+endif()
+function(loadbar_check_asan)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_TRY_COMPILE_CONFIGURATION RelWithDebInfo)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+    set(CMAKE_REQUIRED_FLAGS "/fsanitize=address /Zi")
+    set(CMAKE_REQUIRED_LINK_OPTIONS "/INCREMENTAL:NO")
+    check_cxx_source_compiles([=[
+        #include <string>
+        #include <vector>
+        int main(int argc, char **) {
+            std::vector<std::wstring> values(1, L"Loadbar");
+            return values.front().at(static_cast<std::size_t>(argc)) == L'a';
+        }
+    ]=] LOADBAR_ASAN_RELWITHDEBINFO_CAN_LINK)
+    cmake_pop_check_state()
+    if(NOT LOADBAR_ASAN_RELWITHDEBINFO_CAN_LINK)
+        # A later configure must work after restoring the toolchain component.
+        unset(LOADBAR_ASAN_RELWITHDEBINFO_CAN_LINK CACHE)
+        message(FATAL_ERROR "ASan needs the matching Visual Studio C++ AddressSanitizer component; see the try-compile diagnostics")
+    endif()
+endfunction()
+if(LOADBAR_ASAN)
+    loadbar_check_asan()
 endif()
 
 add_library(loadbar_options INTERFACE)
@@ -62,7 +121,8 @@ target_sources(loadbar_model PRIVATE src/model/temperature.cpp)
 target_include_directories(loadbar_model PUBLIC src)
 target_link_libraries(loadbar_model PUBLIC loadbar_options)
 add_library(loadbar_platform STATIC src/platform/desktop.cpp)
-target_link_libraries(loadbar_platform PUBLIC loadbar_model user32 shell32 shcore advapi32)
+target_link_libraries(loadbar_platform PUBLIC loadbar_model user32 shell32 shcore advapi32
+    PRIVATE runtimeobject)
 add_library(loadbar_telemetry STATIC src/telemetry/pdh.cpp src/telemetry/discovery.cpp src/telemetry/collector.cpp src/telemetry/network.cpp)
 target_sources(loadbar_telemetry PRIVATE src/telemetry/temperature.cpp src/telemetry/asus_temperature.cpp)
 target_sources(loadbar_telemetry PRIVATE src/telemetry/vendor_temperature.cpp)
@@ -72,7 +132,9 @@ target_link_libraries(loadbar_telemetry PUBLIC loadbar_platform pdh setupapi iph
 add_library(loadbar_ui STATIC src/ui/renderer.cpp src/ui/text_preferences.cpp)
 target_sources(loadbar_ui PRIVATE src/ui/embedded_font.cpp)
 target_link_libraries(loadbar_ui PUBLIC loadbar_platform d2d1 dwrite runtimeobject)
-add_executable(loadbar WIN32 src/app/main.cpp src/app/application.cpp src/app/settings_ui.cpp resources/loadbar.rc)
+add_library(loadbar_app OBJECT src/app/application.cpp src/app/settings_ui.cpp)
+target_link_libraries(loadbar_app PUBLIC loadbar_telemetry loadbar_ui wtsapi32 comctl32)
+add_executable(loadbar WIN32 src/app/main.cpp resources/loadbar.rc)
 target_include_directories(loadbar PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 # RC's file-backed resources are not discovered by Ninja's C++ dependency scanner.
 set_property(SOURCE resources/loadbar.rc APPEND PROPERTY OBJECT_DEPENDS
@@ -80,7 +142,7 @@ set_property(SOURCE resources/loadbar.rc APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/loadbar_version.h")
 set_target_properties(loadbar PROPERTIES OUTPUT_NAME Loadbar)
-target_link_libraries(loadbar PRIVATE loadbar_telemetry loadbar_ui wtsapi32 comctl32)
+target_link_libraries(loadbar PRIVATE loadbar_app)
 target_link_options(loadbar PRIVATE /MANIFEST:EMBED
     "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/loadbar.manifest")
 
@@ -103,13 +165,11 @@ set_tests_properties(loadbar-rendering PROPERTIES TIMEOUT 60)
 
 # Explicit documentation fixture only; never linked into the application or normal tests.
 add_executable(loadbar_readme_frames EXCLUDE_FROM_ALL tests/readme_frames.cpp)
-# No modules are used. Keep its compile command usable by tidy before this opt-in target
-# is built; otherwise CMake adds a response file generated only by the optional build.
-set_target_properties(loadbar_readme_frames PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(loadbar_readme_frames PRIVATE loadbar_ui windowscodecs ole32)
 
-add_executable(loadbar_settings_tests tests/settings_window.cpp src/app/application.cpp src/app/settings_ui.cpp)
-target_link_libraries(loadbar_settings_tests PRIVATE loadbar_telemetry loadbar_ui wtsapi32 comctl32)
+add_executable(loadbar_settings_tests tests/settings_window.cpp)
+target_sources(loadbar_settings_tests PRIVATE tests/desktop_startup.cpp)
+target_link_libraries(loadbar_settings_tests PRIVATE loadbar_app)
 target_link_options(loadbar_settings_tests PRIVATE /MANIFEST:EMBED
     "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/loadbar.manifest")
 # /MANIFESTINPUT alone is only a linker option, not a Ninja file dependency.
@@ -119,7 +179,6 @@ foreach(target IN ITEMS loadbar loadbar_settings_tests)
 endforeach()
 add_test(NAME loadbar-settings COMMAND loadbar_settings_tests)
 add_executable(loadbar_temperature_probe EXCLUDE_FROM_ALL tests/temperature_probe.cpp)
-set_target_properties(loadbar_temperature_probe PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(loadbar_temperature_probe PRIVATE loadbar_telemetry)
 foreach(target IN ITEMS loadbar loadbar_render_tests loadbar_readme_frames loadbar_settings_tests)
     target_sources(${target} PRIVATE resources/fonts.rc)

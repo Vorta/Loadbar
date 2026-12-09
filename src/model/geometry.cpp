@@ -4,29 +4,74 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <ranges>
 
 namespace loadbar {
+bool same_device_path(std::wstring_view left, std::wstring_view right) noexcept {
+    // PnP monitor paths contain ASCII identifiers and a GUID. Fold without a locale.
+    const auto fold = [](wchar_t value) noexcept {
+        return value >= L'A' && value <= L'Z' ? value + (L'a' - L'A') : value;
+    };
+    return std::ranges::equal(left, right, {}, fold, fold);
+}
+std::optional<std::size_t> match_monitor(std::span<const Monitor> monitors,
+                                         const MonitorIdentity &preference) {
+    std::optional<std::size_t> match;
+    if (!preference.stable_id.empty()) {
+        for (auto [index, monitor] : std::views::enumerate(monitors)) {
+            if (monitor.identity.stable_id == preference.stable_id) {
+                if (match) {
+                    return std::nullopt;
+                }
+                match = static_cast<std::size_t>(index);
+            }
+        }
+        if (match) {
+            return match;
+        }
+    }
+    if (preference.path.empty()) {
+        return std::nullopt;
+    }
+    for (auto [index, monitor] : std::views::enumerate(monitors)) {
+        const auto &identity = monitor.identity;
+        if (same_device_path(identity.path, preference.path)) {
+            if (match || (!preference.stable_id.empty() && !identity.stable_id.empty())) {
+                return std::nullopt;
+            }
+            match = static_cast<std::size_t>(index);
+        }
+    }
+    return match;
+}
 std::optional<MonitorSelection> select_monitor(std::span<const Monitor> monitors,
-                                               std::wstring_view preference) {
+                                               const MonitorIdentity &preference) {
     if (monitors.empty()) {
         return std::nullopt;
     }
-    if (!preference.empty()) {
-        for (std::size_t index = 0; index < monitors.size(); ++index) {
-            if (monitors[index].id == preference) {
-                return MonitorSelection{index, false};
-            }
-        }
+    if (const auto match = match_monitor(monitors, preference)) {
+        return MonitorSelection{*match, false};
     }
     const auto primary = std::ranges::find(monitors, true, &Monitor::primary);
-    const auto index =
-        primary == monitors.end() ? 0U : static_cast<std::size_t>(primary - monitors.begin());
-    return MonitorSelection{index, !preference.empty()};
+    if (primary == monitors.end()) {
+        return std::nullopt;
+    }
+    return MonitorSelection{static_cast<std::size_t>(primary - monitors.begin()),
+                            !preference.empty()};
 }
 bool valid_rect(Rect rect) noexcept {
     return rect.right > rect.left && rect.bottom > rect.top &&
            static_cast<std::int64_t>(rect.right) - rect.left <= std::numeric_limits<int>::max() &&
            static_cast<std::int64_t>(rect.bottom) - rect.top <= std::numeric_limits<int>::max();
+}
+bool matches_display_source(Rect desktop, Rect surface, bool quarter_turn) noexcept {
+    if (!valid_rect(desktop) || !valid_rect(surface)) {
+        return false;
+    }
+    return desktop == surface ||
+           (quarter_turn && desktop.left == surface.left && desktop.top == surface.top &&
+            desktop.right - desktop.left == surface.bottom - surface.top &&
+            desktop.bottom - desktop.top == surface.right - surface.left);
 }
 std::optional<Rect> fit_window(Rect suggested, Rect work_area) noexcept {
     if (!valid_rect(suggested) || !valid_rect(work_area)) {

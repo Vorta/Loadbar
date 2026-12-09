@@ -1,5 +1,158 @@
 # Testing and verification
 
+## Whole-codebase review follow-up (1.4.0)
+
+The corrected tree includes deterministic coverage for session-registration retries
+and lock state, one-write legacy migration, monitor drafts, fine wheel deltas, literal
+tooltip text, render retries with no further samples, stale and fatal worker generations,
+asynchronous cancellation, GPU/NIC discovery failures, recycled LUIDs, device collisions,
+partially classified CPU grids, thermal cadence after reconfiguration and worker replacement,
+tooltip identity after layout changes, visibility changes after worker failure, and transactional
+package rollback.
+
+The packaged candidate is verified separately from the earlier running build observed
+for the baseline. Its next live check is the [sign-in procedure](#first-sign-in-check).
+[Passive and offscreen evidence](performance.md#v140-passive-baseline).
+
+```powershell
+. ./scripts/enter-dev-shell.ps1
+foreach ($preset in @('windows-x64-debug','windows-x64-release','windows-x64-relwithdebinfo')) {
+    cmake --preset $preset
+    cmake --build --preset $preset --parallel 8
+    ctest --preset $preset --output-on-failure
+}
+cmake --fresh --preset windows-x64-asan
+cmake --preset windows-x64-asan
+cmake --fresh --preset windows-x64-debug -B out/build/v140-review-fresh-tidy
+cmake --build out/build/v140-review-fresh-tidy --target format-check
+cmake --build out/build/v140-review-fresh-tidy --target tidy
+clang-tidy -p out/build/v140-review-fresh-tidy/tidy-commands src/app/application.cpp src/app/settings_ui.cpp tests/desktop_startup.cpp
+cmake --build --preset windows-x64-debug --target analyze
+$env:CMAKE_BUILD_PARALLEL_LEVEL = '5'
+& ./scripts/check-manifest-incremental.ps1
+& ./scripts/check-manifest-incremental.ps1 -Resource License
+pwsh -NoProfile -File scripts/check-package-rollback.ps1
+pwsh -NoProfile -File scripts/package-release.ps1
+git -c core.safecrlf=false diff --check
+```
+
+| Check | Result |
+| --- | --- |
+| Debug configure, build and CTest | Passed. 4/4 suites in 14.23 s. |
+| Release configure, build and CTest | Passed. 4/4 suites in 6.88 s. |
+| RelWithDebInfo configure, build and CTest | Passed. 4/4 suites in 6.77 s. |
+| Format-check and clang-tidy | Passed on the final source. |
+| MSVC analysis | Passed. The separate analysis build rebuilt all affected targets. |
+| Resource increments | Passed. A manifest-only change relinked both executable targets. A stale notice failed the exact-byte check, and a license-only change rebuilt it. |
+| Package rollback and local staging | Passed. An isolated failed promotion restored the earlier files. Staging reran Release CTest (4/4 in 6.46 s). |
+| Release image inspection | x64 Windows GUI, Windows imports, required mitigations, embedded manifest, matching build and staged hashes, and single-entry archive verified. |
+
+The corrected ASan link probe reruns after failure and uses `/MT` without `/RTC1`.
+It still reaches LNK1104 for the missing `clang_rt.asan_static_runtime_thunk-x86_64.lib`.
+The matching MSVC sanitizer component is required for ASan CTest. Command logs live
+under ignored `out/v140-review/`.
+
+## Sign-in and monitor identity (1.4.0)
+
+The hidden-window suite uses an injected clock, display inventory and Shell calls. It checks
+startup grace, retry deadlines, no automatic Settings presentation, primary fallback without
+overwriting the preference, stable-ID return after a connector change, Explorer recovery,
+and menu choices captured before a display change. Tests also cover a returning display
+whose first Shell placement fails, migration only after placement, save failures, and
+explicit Retry/Exit when neither route is accessible.
+
+On Windows 11 Pro build 26300.10248, a read-only probe called the production display and
+settings readers in a Per-Monitor V2 process. It found three desktop monitors with distinct
+interface paths and stable IDs, including both portrait displays. The saved preference
+resolved to the right-hand display. The first probe exposed a portrait bounds mismatch,
+which was corrected and added to the geometry regressions. The final output is in
+`out/v140-monitor-probe.log`. The probe created no window, AppBar or registry writes.
+
+### Automated verification
+
+The three runnable presets passed all four suites. Release was repeated when staging
+the candidate.
+
+| Preset | Configure and build | CTest |
+| --- | --- | --- |
+| `windows-x64-debug` | Passed | 4/4 (14.86 s) |
+| `windows-x64-release` | Passed | 4/4 (6.69 s, plus 7.82 s in the packaging run) |
+| `windows-x64-relwithdebinfo` | Passed | 4/4 (5.54 s) |
+| `windows-x64-asan` | Final C++23 probe passed. ASan link probe blocked by missing matching runtime libraries. | Pending |
+
+Tool and build commands used in PowerShell 7 from the repository root:
+
+```powershell
+. ./scripts/enter-dev-shell.ps1
+foreach ($preset in @('windows-x64-debug', 'windows-x64-release', 'windows-x64-relwithdebinfo')) {
+    cmake --fresh --preset $preset
+    cmake --build --preset $preset --parallel 8
+    ctest --preset $preset --output-on-failure
+}
+cmake --fresh --preset windows-x64-asan
+cmake --build --preset windows-x64-asan --parallel 8
+cmake --build --preset windows-x64-debug --target format-check
+cmake --build --preset windows-x64-debug --target tidy
+cmake --fresh -S . -B out/build/windows-x64-debug/analyze -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLOADBAR_ANALYZE=ON
+cmake --build --preset windows-x64-debug --target analyze
+& ./scripts/check-manifest-incremental.ps1
+& ./scripts/check-manifest-incremental.ps1 -Resource License
+pwsh -NoProfile -File scripts/package-release.ps1
+git -c core.safecrlf=false diff --check
+```
+
+The final rebuilds used `--parallel 7`. Packaging ran with
+`CMAKE_BUILD_PARALLEL_LEVEL=5`.
+
+Final generated compiler commands use one `-std:c++23` flag each, `-MTd` in Debug, and
+`-MT` in Release and RelWithDebInfo. The Release commands include `/O2`. Format-check,
+clang-tidy, MSVC analysis and both isolated resource checks passed. The resource check now includes
+the vendor notice files in its isolated copy. The affected manifest and license artifacts
+are under `out/build/manifest-check-131eb1d4b68042b7a9029c180ed37994/` and
+`out/build/license-check-6b7d8eef691d4844b6589a1198cdc377/`.
+
+An initial ASan build failed to link `clang_rt.asan_static_runtime_thunk-x86_64.lib`.
+A development-shell probe with Visual Studio's bundled LLVM path reached a second missing
+library, `stl_asan.lib`. The final configure checks these link requirements up front,
+so the ASan build command above reflects the earlier attempt.
+No sanitizer or STL annotations were disabled. Logs are under `out/v140-*.log`, and the
+artifact inspection commands and results are in [packaging.md](packaging.md#140-initial-local-candidate).
+
+The read-only display probe was compiled and run against the Release libraries:
+
+```powershell
+$probe = 'out/v140-monitor-probe'
+$release = 'out/build/windows-x64-release'
+cl.exe /nologo /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8 /EHsc `
+    /std:c++23 /MT /O2 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Isrc `
+    "/Fo$probe/monitor_probe-release.obj" "/Fe$probe/monitor_probe-release.exe" `
+    "$probe/monitor_probe.cpp" "$release/loadbar_platform.lib" "$release/loadbar_model.lib" `
+    user32.lib shell32.lib shcore.lib advapi32.lib runtimeobject.lib
+& "$probe/monitor_probe-release.exe"
+```
+
+### First sign-in check
+
+1. Exit the running copy from the tray/bar menu with **Exit**, or use **Exit Loadbar** in
+   Settings. Back up the current Startup executable and use the staged v1.4.0
+   `Loadbar.exe` as the sole Startup copy. Keep the existing per-user settings so migration
+   can use them. If you intend to revert afterward, also export `HKCU\Software\Loadbar`
+   before the first launch, since the older version cannot read schema 14.
+2. With all three monitors connected, restart Windows and sign in. Check that the bar appears
+   on the saved right-hand display and Settings remains closed. Tray left-click should leave
+   it closed. Open it through **Right-click → Settings / metric details…** and confirm the
+   selected monitor's label and position.
+3. If testing late arrival, start with the preferred display unavailable. Confirm the
+   primary fallback after about five seconds. Reconnect or wake the preferred display and
+   confirm automatic return and release of the primary's work-area reservation. Check that
+   the left same-model display is never mistaken for the saved choice.
+4. Choose **Exit** in the tray/bar menu or **Exit Loadbar** in Settings. Verify that the
+   tray icon disappears and the reserved workspace returns.
+
+These sign-in and Shell checks, the wider [interactive matrix](#interactive-matrix--pending),
+hardware accuracy, minimum Windows build, controlled performance/soak and clean-machine
+execution remain pending for v1.4.0.
+
 ## CPU temperature availability wording (1.3.1)
 
 On 2026-10-10, the interface-open failure and initial CPU temperature detail were changed to
@@ -893,8 +1046,11 @@ Run in PowerShell 7 from the repository root:
 . .\scripts\enter-dev-shell.ps1
 foreach ($preset in @('windows-x64-debug','windows-x64-release','windows-x64-relwithdebinfo','windows-x64-asan')) {
     cmake --preset $preset
+    if ($LASTEXITCODE -ne 0) { throw "Configure failed for $preset" }
     cmake --build --preset $preset
+    if ($LASTEXITCODE -ne 0) { throw "Build failed for $preset" }
     ctest --preset $preset --output-on-failure
+    if ($LASTEXITCODE -ne 0) { throw "Tests failed for $preset" }
 }
 cmake --build --preset windows-x64-debug --target format-check
 cmake --build --preset windows-x64-debug --target tidy
@@ -909,7 +1065,7 @@ specific hardware and never register a live AppBar:
 | loadbar-unit | Rates/statuses, settings migration, topology/identity parsing, GPU aggregation, bounded delivery, discovery failures, continuity and session peaks |
 | loadbar-resources | Embedded icon, manifest, exact license bytes and version/author metadata |
 | loadbar-rendering | Production Direct2D rendering into WIC bitmaps, layout/scale, 0/50/100% colors/fills, high contrast, hover and resource failure/recovery |
-| loadbar-settings | Hidden native controls, draft/apply/cancel, keyboard/scrolling layout, monitor refresh, tray flags and resize invalidation |
+| loadbar-settings | Hidden native controls, draft/apply/cancel, keyboard/scrolling layout, monitor refresh, tray flags, startup and recovery, resize invalidation |
 
 Deterministic cases include irregular/zero intervals, reset/reconnect, non-finite data, 64-bit
 counters, multiple processor groups, heterogeneous/SMT cores, invalid/duplicate/reordered
@@ -974,7 +1130,7 @@ separately before treating any reading as accurate.
 | Another AppBar shortens/lengthens the edge with unchanged readings | Immediate reflow and recomputed minimum independent of new telemetry |
 | 100/125/150/200% DPI, text scale, light/dark high contrast | Consistent reservation/content; distinguishable CPU load; controls and tooltips readable |
 | Preferred monitor disconnect, primary change, reconnect | Single primary fallback, retained preference, automatic return; open Settings choices refresh without losing edits |
-| Explorer restart | Tray and AppBar restored once; repeated failure leaves Settings/Exit |
+| Explorer restart | Tray and AppBar restored once; if both routes remain inaccessible after retries, the separate Retry/Exit dialog appears |
 | Second launch | Existing-instance report; no additional reservation |
 | Lock/unlock and suspend/resume, including resume while locked | No catch-up bursts; re-primed counters; sampling paused until unlocked |
 | Exclusive/borderless fullscreen on selected/other monitors | No focus/topmost fight; retained reservation and restoration without activation |

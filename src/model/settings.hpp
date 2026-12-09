@@ -17,17 +17,26 @@ using HiddenDiskIds = std::vector<std::wstring>;
 bool hide_disk(HiddenDiskIds &ids, std::wstring id);
 void show_disk(HiddenDiskIds &ids, std::wstring_view id);
 inline constexpr std::size_t kMaximumHiddenDisks = 1024;
+inline constexpr std::size_t kMaximumDeviceIdCharacters = 1024;
 // Quoted IDs may escape every character; include space/quotes and the existing settings fields.
 inline constexpr std::size_t kMaximumSettingsCharacters =
-    8192 + kMaximumHiddenDisks * (2 * 1024 + 3);
+    8192 + (kMaximumHiddenDisks + 1) * (2 * kMaximumDeviceIdCharacters + 3);
 
 enum class Edge : std::uint8_t { automatic, left, top, right, bottom };
 enum class Alignment : std::uint8_t { start, center, end };
+struct MonitorIdentity {
+    std::wstring path;
+    std::wstring stable_id;
+    [[nodiscard]] bool empty() const noexcept {
+        return path.empty() && stable_id.empty();
+    }
+    bool operator==(const MonitorIdentity &) const = default;
+};
 struct Settings {
     Edge edge{Edge::automatic};
     double thickness{kMinimumThicknessDips};
     std::uint32_t interval_ms{1000};
-    std::wstring monitor_id;
+    MonitorIdentity monitor;
     // Migrated from v1/v2 and retained until resolved against the chosen monitor.
     std::optional<double> legacy_percent;
     std::wstring gpu_id;
@@ -44,6 +53,7 @@ struct Settings {
 [[nodiscard]] inline bool disk_visible(std::wstring_view id, const Settings &settings) {
     return !disk_hidden(settings.hidden_disks, id);
 }
+[[nodiscard]] bool valid_device_id(std::wstring_view id) noexcept;
 [[nodiscard]] bool valid_settings(const Settings &settings);
 [[nodiscard]] bool collection_changed(const Settings &before, const Settings &after);
 [[nodiscard]] std::wstring encode_settings(const Settings &settings);

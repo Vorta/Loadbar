@@ -211,7 +211,7 @@ struct VendorGpuTemperature::State {
             matched = true;
             for (NvU32 n = 0; n < info.physicalGpuCount; ++n) {
                 const auto handle = info.physicalGpuHandles[n];
-                if (!handle || std::ranges::find(nv_gpus, handle) != nv_gpus.end()) {
+                if (!handle || std::ranges::contains(nv_gpus, handle)) {
                     return failure(now, L"Duplicate NVAPI physical GPU", ERROR_INVALID_DATA);
                 }
                 nv_gpus.push_back(handle);
@@ -455,8 +455,7 @@ struct VendorGpuTemperature::State {
             }
             if (properties.type == CTL_TEMP_SENSORS_GPU) {
                 if (!sensors[i] ||
-                    std::ranges::find(intel_gpu_sensors, sensors[i], &IntelSensor::handle) !=
-                        intel_gpu_sensors.end()) {
+                    std::ranges::contains(intel_gpu_sensors, sensors[i], &IntelSensor::handle)) {
                     return failure(now, L"Duplicate IGCL sensor", ERROR_INVALID_DATA);
                 }
                 intel_gpu_sensors.push_back({sensors[i]});

@@ -21,7 +21,7 @@ No provider, Shell or graphics call runs under its mutex. Configuration generati
 obsolete samples; a separate worker ID rejects late failure messages after Retry. Immutable
 catalogs accompany snapshots so coalescing cannot lose discovery changes.
 
-Application owns continuity, rate peaks, CPU identities and the completed disk inventory
+Application owns continuity, rate peaks, CPU identities and the completed device inventories
 across worker replacement. Only the active worker accesses these objects; Retry joins the old
 worker before replacing it. Provider details and retention bounds are in [metrics.md](metrics.md).
 
@@ -39,11 +39,48 @@ final rectangle to avoid notification loops. Display/DPI changes and re-registra
 that constraint. The safety cap is 25% of the monitor's perpendicular dimension; impossible
 layouts fail visibly instead of omitting widgets.
 
-Monitor preferences use display-configuration target paths. A missing preference falls back
-to primary without losing the saved identity. Monitor choices refresh independently of the
-telemetry catalog and preserve Settings drafts. Fullscreen lowers z-order without activation
-and keeps the reservation. Explorer restart restores registration and the tray; repeated failure
-removes the reservation and leaves Settings/Exit available.
+Display discovery joins active, available display-configuration paths to GDI desktop monitors
+by source name and geometry. A portrait target can use source dimensions in landscape order,
+so matching accounts for 90- and 270-degree rotation. AppBar placement uses GDI's desktop
+rectangle in physical pixels. Ambiguous source-to-target mappings have no selectable identity.
+Available monitor labels show dimensions, position and primary status to distinguish same-model
+panels. Settings preserves the current draft on refresh, and an open context menu retains the
+identities it displayed. [Display configuration](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig).
+
+The saved choice uses a unique Windows stable monitor ID, with a unique, case-insensitive
+interface path as fallback when it does not conflict with a known stable ID. Windows may
+change its ID for monitors that report identical hardware identifiers or vary by input port.
+When the same interface path reports a contradictory stable ID, Settings asks the user
+to select the display again.
+[Stable monitor ID](https://learn.microsoft.com/en-us/uwp/api/windows.devices.display.core.displaytarget.stablemonitorid?view=winrt-28000).
+
+Startup places a ready preferred display immediately. An unresolved preference gets a
+five-second grace period with checks every 500 ms. At the deadline the bar uses the primary,
+retaining the preference. After retries at 1, 2, 4, 8 and 16-second delays, discovery waits
+for events. Monitor arrival/removal, display updates, session unlock and resume reconcile
+placement. Moving to a different display releases the earlier reservation first. If the
+returning monitor cannot yet reserve space, a usable primary fallback is restored for the
+next retry. Geometry changes for the same monitor preference resize that fallback in place.
+If the earlier retries ran out and Windows now resolves the preferred monitor, applying
+new geometry schedules a fresh bounded probe. When that geometry cannot be placed on the
+fallback, the recognized preferred display gets an immediate attempt before Settings rolls back.
+Shell-driven layout changes also try the preferred display if they lose a working fallback.
+Losing both reservations starts bounded recovery even if previous display retries ran out.
+That recovery can restore the primary first while the preferred display is still unavailable.
+An unsuccessful explicit move restores the previous reservation and settings. Telemetry-only
+layout events use the cached monitor list.
+
+Fullscreen lowers z-order without activation and keeps the reservation. Explorer broadcasts
+coalesce registration and tray restoration. Tray retries have their own bounded deadlines,
+independent of placement. Only the explicit Settings command in the context menu presents
+Settings. Failures are shown in the menu, details or Settings footer. When both the bar and
+tray are inaccessible after retries, a separate Retry/Exit dialog provides recovery and
+dismisses itself if either route returns.
+
+Session notification registration has its own bounded retries when Windows services are still
+starting. A successful registration reads the current lock state once. Later notifications
+drive pause and resume without polling. A failed registration remains available through Retry.
+[Windows session notifications](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification).
 
 A session-local mutex with a user-only ACL enforces one instance per user/session. A second
 launch reports the existing instance before creating an AppBar; there is no IPC payload.
@@ -57,23 +94,34 @@ drawing transforms and clipping, including failed text-resource creation.
 
 ## Settings
 
-A versioned registry value stores committed settings. Schema 11 adds an independent popup-tooltip
+A versioned registry value stores committed settings. Schema 14 appends the opaque stable
+monitor ID. Schemas 1–13 retain their interface path when loaded. Successful placement on
+the intended display saves legacy percentage-to-DIP conversion and any available stable
+identity in one write. An open form updates only placement fields that still match their
+previous committed values. While the preferred display is absent, any legacy percentage
+conversion is temporary and uses the primary's geometry for that placement.
+Schema 11 adds an independent popup-tooltip
 flag, enabled for new installations and migrated from the old hover-info flag for schemas 1–10.
 Schema 10 added CPU-square, hover-info and Task Manager click flags, defaulting to false/true/true
 for schemas 1–9. These choices affect only UI behavior and do not restart collectors.
 Show info on hover controls inline numbers; Show tooltips controls the bar popup. Disabling
 tooltips pops and deactivates them with
 [TTM_ACTIVATE](https://learn.microsoft.com/en-us/windows/win32/controls/ttm-activate), and switching
-the option clears the text cache. Retention-age refresh follows tooltip visibility independently
-of inline numbers; the notification-area tooltip remains available. Schema 9 added a set of
+the option clears the text cache. The popup asks for current readings before it sizes its text.
+It pauses while a changed layout is waiting to draw, so hit targets match the current snapshot.
+Retention-age refresh follows native show and pop notifications independently of inline
+numbers. The notification-area tooltip remains available.
+[Native tooltip notifications](https://learn.microsoft.com/en-us/windows/win32/controls/tooltip-controls).
+Schema 9 added a set of
 explicitly hidden physical-disk identities to the independent GPU/network visibility flags and
 whole-number thickness;
 older schemas validate against their original bounds before migrating percentage/fractional
 sizes and retired appearance/rate controls. Conversion uses the resolved monitor and DPI.
-Schemas 1–7 migrate with both widgets visible and device preferences intact. Loading never
-writes; a save failure preserves the active in-memory configuration. Schemas 1–8 have no
-disk exclusions. The bounded set accepts up to 1,024 IDs of up to 1,024 UTF-16 characters;
-the decoder and registry reader share a 2,108,416-character limit including escaping.
+Schemas 1–7 migrate with both widgets visible and device preferences intact. Registry reads
+have no write side effects. A save failure preserves the active in-memory configuration.
+Schemas 1–8 have no disk exclusions. The bounded set accepts up to 1,024 IDs of up to 1,024
+UTF-16 characters. The decoder and registry reader share a 2,110,467-character limit
+including escaping.
 A sorted unique vector keeps empty settings allocation-free and moves nonthrowing;
 model mutation helpers maintain canonical ordering for equality and binary lookup.
 Disconnected exclusions remain saved, so reconnecting a hidden disk does not reveal it.
@@ -95,20 +143,23 @@ committed values. Placement
 failure retains the draft. Tray changes refresh a clean form and preserve edits. Actionable
 footer messages cover placement, sampling, tray, rendering, persistence and monitor fallback.
 Retry appears only for recoverable infrastructure failures; individual counters retry themselves.
-The Close button discards unapplied edits and hides Settings without stopping monitoring,
-even if the tray icon is unavailable. Exit Loadbar retains its full label in compact layouts
-and shuts down the application. Title-bar close/Escape retain the existing recovery policy:
-they normally leave monitoring active, but exit if the tray path is unavailable.
+Close, the title-bar close button and Escape discard unapplied edits and hide Settings
+while monitoring continues. Exit Loadbar retains its full label in compact layouts and
+shuts down the application.
 
 ## Rendering and resources
 
 The renderer consumes completed snapshots, never providers. Sample changes, resize, expose,
 hover and status deadlines invalidate content; there is no continuous rendering loop. Cached
 fonts, layouts, icon geometry and bounded glow bitmaps are reused. Resource groups commit
-atomically; target loss discards only target-bound resources. See [design.md](design.md).
+atomically. A render failure discards target-bound resources and schedules one-shot retries
+after 250 ms, 1 second and 2 seconds. While waiting or after exhaustion, telemetry does not
+rebuild the target. An explicit Retry or a display or visibility change re-arms recovery.
+Hiding, minimizing, locking or suspending cancels scheduled render work. [Design](design.md).
 
 Native tooltips and the Settings readings list expose readings, identities and raw status.
-Tooltip byte quantities use compact MB/GB; inline and Settings formatting remain independent.
+Tooltips preserve literal device names, and byte quantities use compact MB/GB.
+Inline and Settings formatting remain independent.
 Painted cores are not separate UI Automation elements. List structure is reused across samples.
 
 Defaults, `resources/loadbar.ico`, manifest, version metadata and the MIT notice are

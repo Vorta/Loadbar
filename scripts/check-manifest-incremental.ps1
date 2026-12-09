@@ -5,7 +5,7 @@ $sourceRoot = Split-Path -Parent $PSScriptRoot
 $checkRoot = Join-Path $sourceRoot ('out/build/' + $Resource.ToLowerInvariant() + '-check-' + [Guid]::NewGuid().ToString('N'))
 $copyRoot = Join-Path $checkRoot 'source'
 New-Item -ItemType Directory -Path $copyRoot -Force | Out-Null
-foreach ($item in @('CMakeLists.txt','CMakePresets.json','LICENSE','src','tests','resources','cmake','scripts')) {
+foreach ($item in @('CMakeLists.txt','CMakePresets.json','LICENSE','src','tests','resources','third_party','cmake','scripts')) {
     Copy-Item -LiteralPath (Join-Path $sourceRoot $item) -Destination $copyRoot -Recurse
 }
 Push-Location $copyRoot

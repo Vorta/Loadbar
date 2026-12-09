@@ -114,11 +114,11 @@ Result<void> PdhQuery::open(const std::vector<std::wstring> &paths) {
     }
     return {};
 }
-Result<void> PdhQuery::collect(Clock::time_point now) {
+Result<void> PdhQuery::collect(decltype(&PdhCollectQueryData) read, decltype(&Clock::now) clock) {
     if (!query_) {
         return std::unexpected(Error{L"PDH query not open", ERROR_INVALID_HANDLE});
     }
-    const auto code = PdhCollectQueryData(query_);
+    const auto code = read(query_);
     if (code != ERROR_SUCCESS) {
         samples_ = 0;
         for (auto &instances : previous_instances_) {
@@ -126,54 +126,65 @@ Result<void> PdhQuery::collect(Clock::time_point now) {
         }
         return std::unexpected(pdh_error(L"PdhCollectQueryData", code));
     }
+    // PDH uses native counter timing for formatted values. The host completion times
+    // describe the query's cadence and age without interpreting PDH's own time base.
     previous_ = now_;
-    now_ = now;
+    now_ = clock();
     if (samples_ < 2) {
         ++samples_;
     }
     return {};
 }
-Result<void> PdhQuery::array(std::size_t index, Unit unit, std::vector<CounterItem> &result) {
+Result<void> PdhQuery::array(std::size_t index, Unit unit, std::vector<CounterItem> &result,
+                             decltype(&PdhGetFormattedCounterArrayW) read) {
     if (index >= counters_.size()) {
         return std::unexpected(Error{L"PDH counter index", ERROR_INVALID_PARAMETER});
     }
+    constexpr DWORD flags = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+    auto &instances = previous_instances_[index];
+    const auto fail = [&](const wchar_t *operation, PDH_STATUS code) -> Result<void> {
+        instances.clear();
+        if (samples_ < 2 && (code == PDH_INVALID_DATA || code == PDH_CSTATUS_INVALID_DATA)) {
+            return std::unexpected(Error{L"Priming PDH counters", ERROR_NOT_READY});
+        }
+        return std::unexpected(pdh_error(operation, code));
+    };
     for (int attempt = 0; attempt < 3; ++attempt) {
-        DWORD size{}, count{};
-        auto code = PdhGetFormattedCounterArrayW(
-            counters_[index], PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &size, &count, nullptr);
-        if (code != PDH_MORE_DATA) {
-            previous_instances_[index].clear();
+        DWORD count{};
+        if (buffer_.empty() || attempt != 0) {
+            DWORD required{};
+            const auto code = read(counters_[index], flags, &required, &count, nullptr);
             if (code == ERROR_SUCCESS && count == 0) {
+                instances.clear();
                 result.clear();
                 return {};
             }
-            if (samples_ < 2 && (code == PDH_INVALID_DATA || code == PDH_CSTATUS_INVALID_DATA)) {
-                return std::unexpected(Error{L"Priming PDH counters", ERROR_NOT_READY});
+            if (code != PDH_MORE_DATA) {
+                return fail(L"PDH array size", code == ERROR_SUCCESS ? ERROR_INVALID_DATA : code);
             }
-            return std::unexpected(pdh_error(L"PDH array size", code));
+            if (required == 0 || required > kMaximumBuffer) {
+                return fail(L"PDH array bounds", ERROR_INVALID_DATA);
+            }
+            if (required > buffer_.size()) {
+                buffer_.resize(required);
+            }
         }
-        if (size == 0 || size > kMaximumBuffer) {
-            return std::unexpected(Error{L"PDH array bounds", ERROR_INVALID_DATA});
-        }
-        buffer_.resize(size);
-        code = PdhGetFormattedCounterArrayW(
-            counters_[index], PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &size, &count,
-            reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(buffer_.data()));
+        // A warmed buffer is already valid for an oversized read. After an undersized
+        // result, ignore its size and ask with a null buffer on the next attempt.
+        auto size = static_cast<DWORD>(buffer_.size());
+        count = 0;
+        const auto code = read(counters_[index], flags, &size, &count,
+                               reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(buffer_.data()));
         if (code == PDH_MORE_DATA || code == PDH_INVALID_ARGUMENT) {
             continue;
         }
         if (code != ERROR_SUCCESS) {
-            previous_instances_[index].clear();
-            if (samples_ < 2 && (code == PDH_INVALID_DATA || code == PDH_CSTATUS_INVALID_DATA)) {
-                return std::unexpected(Error{L"Priming PDH counters", ERROR_NOT_READY});
-            }
-            return std::unexpected(pdh_error(L"PDH array", code));
+            return fail(L"PDH array", code);
         }
-        if (count > buffer_.size() / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W)) {
-            return std::unexpected(Error{L"PDH item bounds", ERROR_INVALID_DATA});
+        if (size > buffer_.size() || count > size / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W)) {
+            return fail(L"PDH item bounds", ERROR_INVALID_DATA);
         }
         const auto *items = reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W *>(buffer_.data());
-        auto &instances = previous_instances_[index];
         instances.begin();
         result.resize(count);
         for (DWORD i = 0; i < count; ++i) {
@@ -191,7 +202,6 @@ Result<void> PdhQuery::array(std::size_t index, Unit unit, std::vector<CounterIt
         instances.finish();
         return {};
     }
-    previous_instances_[index].clear();
-    return std::unexpected(Error{L"PDH array changed repeatedly", ERROR_RETRY});
+    return fail(L"PDH array changed repeatedly", ERROR_RETRY);
 }
 } // namespace loadbar

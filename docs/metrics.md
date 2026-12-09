@@ -2,9 +2,11 @@
 
 All normal execution uses the real providers below. Synthetic values are limited to explicit
 tests and the optional README fixture.
-Discovery and collection run on the worker, never in paint. Device metadata refreshes every
-30 seconds and on reconfiguration/device/resume events. Queries remain open across ordinary
-samples. A changed device/topology or resume resets the applicable baselines.
+Discovery and collection run on the worker. Metadata refreshes at startup, every 30 seconds,
+and after device events, resume or worker Retry. Settings changes bind against the latest
+inventory without delaying the next scheduled scan. A scan superseded before acceptance is
+retried, so a change during discovery cannot mark its inventory current. Queries remain open
+across ordinary samples. A changed device/topology or resume resets the applicable baselines.
 
 Each value carries identity, unit, monotonic timestamp, interval and status. Valid zero is distinct
 from warming-up, stale, unavailable and error. A valid sample becomes stale after the greater of
@@ -12,6 +14,14 @@ three configured intervals or three seconds. Raw missing observations are never 
 failures retain operation/code in details; provider failures do not suppress unrelated families.
 Fatal worker failure exposes Retry. Disk discovery failures retain the last completed inventory;
 other never-discovered families can remain empty until rediscovery.
+
+Each PDH query is stamped on successful return from raw collection. Its interval describes
+the elapsed host monotonic time between query completions. PDH uses its own native timing
+to format percentages and rates. CPU, disk, GPU engines, and GPU memory preserve their
+query's observation time through interpretation. RAM percent and capacity share a separate
+timestamp from completion of the memory-status call.
+[PDH raw collection](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhcollectquerydata)
+· [Physical memory status](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex)
 
 ## Display continuity
 
@@ -28,10 +38,18 @@ RAM and GPU memory retain percent, bytes, capacity and timestamp atomically, wit
 scope separated. Selected GPU/NIC metadata survives temporary disappearance, Retry, and choosing
 A again after B; a never-observed C cannot borrow another device's data. Discovered disks still
 follow the catalog's visibility policy; returning identities recover their cached observations.
+Hidden devices retain identity and label metadata for Settings. Their metric rows remain empty
+and unavailable while hidden, and the worker skips peak and continuity lookups until shown.
 
-A fatal worker delivery marks the newest pending snapshot failed instead of replacing it with
-an empty observation. Both ordinary and fallback failure notifications preserve the latest
-completed data/topology/catalog. When no delivery is pending, the UI retains its current snapshot.
+The worker checks the settings generation after discovery, before thermal reads, and before
+committing an observation to session peaks or continuity. Lock or suspend cancels ongoing
+temperature requests and parks the worker. Asynchronous buffers remain owned until completion.
+After parking, pending completion is checked on resume or joined teardown.
+
+The UI watches the worker's thread handle and also accepts a worker-specific failure message
+during native modal interactions. On exit it consumes any pending observation from the active
+settings generation and refreshes the readings immediately. A failed message post still leaves
+the exit observable through the thread handle.
 
 Storage has at most 69,632 scalar streams, 4,096 coherent memory scopes, and 4,096 known selection
 records for each GPU/NIC family. One value/timestamp (and rate scale metadata) is retained per
@@ -69,7 +87,8 @@ an explicit incomplete summary when a sibling has neither a current nor retained
 
 RAM calls `GlobalMemoryStatusEx`: `100 * (ullTotalPhys - ullAvailPhys) / ullTotalPhys`, in floating
 point after denominator/range checks. The same observation retains used physical bytes and total
-physical bytes. Hover and Settings show e.g. `47.0/63.4GB 74%` (percentage is calculated before
+physical bytes and is timestamped after the Windows memory read. Hover and Settings show e.g.
+`47.0/63.4GB 74%` (percentage is calculated before
 rounding); GB here follows Windows' binary convention, 1,073,741,824 bytes, explicitly labeled in
 the tooltip. Capacity is one decimal and percentage an integer in hover. Errors, stale data,
 resume and worker failures preserve the last coherent percentage/bytes/capacity observation for
@@ -98,17 +117,19 @@ scan, benchmark, media read or SSD assumption is made.
 
 Disk discovery is transactional. Class-list failure, unexpected enumeration termination,
 identity-critical per-device failure, conflicting identity/number mappings or exhausting the
-4,096-interface bound reject the incomplete scan. Only ERROR_NO_MORE_ITEMS completes a scan;
-an exact duplicate mapping is deduplicated. Optional friendly-name/system-disk-preference failure
-uses a label/preference fallback. Failed discovery preserves operation and native code.
+4,096-interface bound reject the incomplete scan. Only ERROR_NO_MORE_ITEMS completes a scan.
+Exact duplicate mappings are deduplicated. When a friendly name is missing, the device
+description or a generic label identifies the disk. Failed discovery preserves operation
+and native code.
 
-Application owns the last successful `DiskInventory`, accessed exclusively by the joined worker,
-so it also survives worker Retry. Failure preserves all known widgets but publishes raw error
-metrics and skips both disk counter queries: old PhysicalDisk numbers cannot be trusted after a
-failed scan. Display continuity retains values, original observation ages and peaks. A never-seen
+Application owns the last successful disk inventory, accessed exclusively by the joined worker,
+so it also survives worker Retry. Failure preserves all known widgets, publishes raw error
+metrics and releases both disk counter queries and their scratch storage. Old PhysicalDisk
+numbers cannot be trusted after a failed scan. Display continuity retains values, original
+observation ages and peaks. A never-seen
 inventory exposes a discovery error in its placeholder, tooltip and Current readings; even native
 ERROR_NOT_READY remains error, not warm-up zero. The normal 30-second rediscovery retries, plus
-existing device/reconfiguration/resume events. Successful rediscovery re-primes both queries,
+existing device and resume events. Successful rediscovery re-primes both queries,
 including when identities/numbers are unchanged. A completed empty scan clears the inventory and
 removes former widgets; a later failure does not resurrect confirmed-removed devices.
 
@@ -144,9 +165,16 @@ by schema migration; it no longer hides other disks.
 `GetIfTable2` discovers interface GUIDs and runtime LUIDs. Automatic selection requires an active
 hardware interface associated with a default route; multiple qualifying routes expose ambiguity.
 Loopback is excluded. Virtual/tunnel interfaces are separately labeled and may be explicitly
-selected. GUIDs are persisted, never transient indices.
+selected. The saved GUID identifies the interface across enumeration changes. Failed
+interface-table reads retain the last complete inventory for Settings and pause collection.
+A failed route-table read pauses Automatic selection. An explicitly selected interface
+can continue when its GUID and current LUID are known from a complete interface table.
 
-`GetIfEntry2` reads 64-bit InOctets and OutOctets. Download/upload are unsigned deltas divided by
+`GetIfEntry2` reads 64-bit InOctets and OutOctets. Each successful read must return the
+selected interface's GUID. A mismatch after LUID reuse invalidates both rate baselines and
+leaves the previous reading and peak intact.
+[Windows network identifiers](https://learn.microsoft.com/en-us/windows/win32/network-interfaces).
+Download/upload are unsigned deltas divided by
 the actual positive `steady_clock` elapsed seconds, timestamped at the completed interface read
 so variable CPU/disk collection latency cannot distort the denominator. Decreases, zero/negative ordering, disconnect,
 reselection and resume prime a new baseline. These measurements include LAN traffic. Link speeds
@@ -186,7 +214,13 @@ existing peaks. Normal two-disk/one-interface use needs six records.
 
 DXGI enumerates non-software adapters and reported dedicated/shared capacities. A display-config
 adapter device path is preferred as persistent identity; a vendor/device/subsystem/revision tuple
-is the fallback. A tuple collision remains ambiguous. A runtime LUID is only the current counter
+is the fallback. Both Automatic and explicit selection require a unique persistent identity,
+including when only one device with a colliding ID would qualify for Automatic.
+An incomplete or failed adapter enumeration preserves the complete prior inventory and
+exposes the native failure. Collection pauses until the adapter binding is verified again.
+A hidden, missing or unverified selection releases GPU collection scratch storage. Last-valid
+display observations remain in the separate continuity cache.
+A runtime LUID is the current counter
 join key, never the persisted key. Automatic selection prefers the largest dedicated capacity;
 ties require selection. DXCore confirms integrated/discrete classification and a single physical
 adapter before memory scope is accepted.
@@ -203,6 +237,9 @@ that do not parse cannot become a misleading healthy value.
 GPU memory first uses the selected `\GPU Adapter Memory(*)\Dedicated Usage` row divided
 by matching DXGI dedicated capacity. If that observation is unavailable, warming, stale or invalid,
 it tries adapter-wide `Shared Usage` against the selected adapter's DXGI shared-memory limit.
+Each query runs only when discovery verified its physical scope and corresponding capacity.
+The worker releases an idle shared-memory query after five seconds of successful dedicated
+observations. Shorter interruptions can still reuse the shared query; a later need reopens it.
 Multiple physical nodes, duplicate rows, unknown scope and zero capacity are rejected separately
 for each source. Engine-query exceptions do not suppress memory queries. No process budgets,
 CurrentUsage, process-memory sums or system-RAM substitution are used.
@@ -289,14 +326,21 @@ can recover after disconnect/reconnect. Shutdown cancels and drains pending requ
 freeing their buffers; a broken driver that never completes cancellation can delay worker join.
 
 Temperature collection is capped at one Hz, or the configured slower sample interval.
+The cap survives cadence changes, hidden or disabled periods, reset, resume and worker
+replacement. A newly allocated drive request can wait up to one thermal interval after
+the latest drive attempt while its identity and cadence settle.
+Each source checks its own monotonic time. CPU and storage observations use the request
+start after opening handles and checking drive power. Successive GPU polls are spaced
+from completion of the preceding Windows or vendor sensor sequence.
 **Show temperatures** is enabled by default. Applying it unchecked hides temperature
 readouts and thermal icon effects, stops new sensor opens/reads and vendor probing, and
 releases idle handles and request buffers. Only completion polling of already-canceled
 asynchronous requests remains until their buffers can be released safely. An executing
 synchronous driver call must return before the worker accepts new settings. No unrelated
-utilization/rate query or session peak is reset. Re-enabling restores retained values with
-their original ages while requesting fresh observations; Settings identifies disabled
-collection as paused and popup tooltips omit temperature values.
+utilization/rate query or session peak is reset. Disabled and hidden sources leave their
+last observation in the continuity cache without copying its diagnostics into each sample.
+Re-enabling restores retained values with their original ages while requesting fresh
+observations. Settings identifies disabled collection as paused and popups omit the values.
 The worker records temperature transitions independently, so an off/on pair coalesced during
 a slow collection still resets only temperature bindings when the worker resumes.
 
@@ -331,10 +375,12 @@ and [formatted arrays](https://learn.microsoft.com/en-us/windows/win32/api/pdh/n
 
 ## Collection and presentation reuse
 
-The optimization pass keeps the sources, scopes and formulas above. Each counter source owns its
-reused arrays; borrowed batches expire on that source's next collection/reset and are copied into
-the coherent snapshot before publication. PDH priming membership distinguishes the prior completed
-array from the array being read. Invalid/disappeared instances lose eligibility and re-prime when
+Each counter source owns its reused arrays. The formatted PDH API reads directly into a warm
+buffer with its allocated size. An undersized-buffer return triggers a new zero-size probe,
+with bounded attempts and validated returned byte and item counts. Borrowed batches expire on
+the source's next collection or reset and are copied into the coherent snapshot before publication.
+PDH priming membership distinguishes the prior completed array from the array being read.
+Invalid or disappeared instances lose eligibility and re-prime when
 they return. GPU caching stores parsed identity only, never a previous counter status/value; its
 8,192-name bound does not drop overflow samples. CPU topology lookup is rebuilt when discovery
 changes, with unmatched counters still labeled as unmapped.
@@ -353,14 +399,16 @@ The 30-second device catalog refresh continues so Settings remains useful. Devic
 last-valid readings and rate peaks remain in memory; visibility is persisted separately.
 Showing a family re-primes only its counters, including rapid hide/show changes coalesced
 before collection. CPU/RAM/disks and the other visible family keep collecting normally.
-Settings reports “Hidden — sampling paused”; hidden metrics do not schedule freshness paints.
+Settings reports “Hidden — sampling paused”. Hidden sources keep their last values in the
+worker's retained caches, without formatting diagnostics or copying them into each snapshot.
 
 ## Hidden physical drives
 
 Settings stores explicit hidden stable IDs, never a whitelist of known drives. Collection still
-publishes those identities with “Hidden — sampling paused” and retains their last observations
-and session peaks. Shared wildcard disk queries continue while at least one disk is visible;
-hidden rows are ignored during interpretation, so their values and peaks do not advance.
+publishes those identities and labels. Settings supplies “Hidden — sampling paused”. Last-valid
+observations and session peaks stay in the retention caches until the drive is shown again.
+Shared wildcard disk queries continue while at least one disk is visible. Hidden rows are
+ignored during interpretation and their values and peaks do not advance.
 When all detected drives are hidden, both disk queries close and skip collection. Showing a
 drive then opens fresh queries and primes them; toggling one drive while others remain visible
 does not reset shared counters. Discovery continues while hidden. New identities automatically

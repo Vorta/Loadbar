@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <locale>
 #include <sstream>
+#include <utility>
 
 namespace loadbar {
 bool disk_hidden(const HiddenDiskIds &ids, std::wstring_view id) noexcept {
@@ -33,10 +34,11 @@ bool collection_changed(const Settings &before, const Settings &after) {
            before.show_temperatures != after.show_temperatures ||
            before.hidden_disks != after.hidden_disks;
 }
+bool valid_device_id(std::wstring_view id) noexcept {
+    return id.size() <= kMaximumDeviceIdCharacters &&
+           std::ranges::none_of(id, [](wchar_t ch) { return ch < 32; });
+}
 bool valid_settings(const Settings &settings) {
-    const auto valid_id = [](const std::wstring &id) {
-        return id.size() <= 1024 && std::ranges::none_of(id, [](wchar_t ch) { return ch < 32; });
-    };
     return settings.edge <= Edge::bottom && std::isfinite(settings.thickness) &&
            settings.thickness >= kMinimumThicknessDips &&
            settings.thickness <= kMaximumThicknessDips &&
@@ -45,22 +47,24 @@ bool valid_settings(const Settings &settings) {
             (std::isfinite(*settings.legacy_percent) && *settings.legacy_percent >= 1 &&
              *settings.legacy_percent <= 25)) &&
            settings.interval_ms >= 250 && settings.interval_ms <= 5000 &&
-           settings.alignment <= Alignment::end && valid_id(settings.monitor_id) &&
-           valid_id(settings.gpu_id) && valid_id(settings.network_id) &&
+           settings.alignment <= Alignment::end && valid_device_id(settings.monitor.path) &&
+           valid_device_id(settings.monitor.stable_id) &&
+           (settings.monitor.stable_id.empty() || !settings.monitor.path.empty()) &&
+           valid_device_id(settings.gpu_id) && valid_device_id(settings.network_id) &&
            settings.hidden_disks.size() <= kMaximumHiddenDisks &&
            std::ranges::is_sorted(settings.hidden_disks) &&
            std::ranges::adjacent_find(settings.hidden_disks) == settings.hidden_disks.end() &&
            std::ranges::all_of(settings.hidden_disks,
-                               [&](const auto &id) { return !id.empty() && valid_id(id); });
+                               [](const auto &id) { return !id.empty() && valid_device_id(id); });
 }
 std::wstring encode_settings(const Settings &settings) {
     std::wostringstream stream;
     stream.imbue(std::locale::classic());
-    // v13 adds independent, default-on readout columns without changing collection.
-    stream << L"Loadbar 13 " << static_cast<unsigned>(settings.edge) << L' '
-           << std::setprecision(17) << settings.thickness << L' ' << settings.interval_ms << L' '
-           << std::quoted(settings.monitor_id) << L' ' << std::quoted(settings.gpu_id) << L' '
-           << std::quoted(settings.network_id) << L' ' << static_cast<unsigned>(settings.alignment)
+    // v14 retains the legacy path and appends the opaque Windows monitor identity.
+    stream << L"Loadbar 14 " << +std::to_underlying(settings.edge) << L' ' << std::setprecision(17)
+           << settings.thickness << L' ' << settings.interval_ms << L' '
+           << std::quoted(settings.monitor.path) << L' ' << std::quoted(settings.gpu_id) << L' '
+           << std::quoted(settings.network_id) << L' ' << +std::to_underlying(settings.alignment)
            << L' ' << settings.gpu_visible << L' ' << settings.network_visible << L' '
            << settings.legacy_percent.value_or(0);
     stream << L' ' << settings.hidden_disks.size();
@@ -69,7 +73,8 @@ std::wstring encode_settings(const Settings &settings) {
     }
     stream << L' ' << settings.cpu_squares << L' ' << settings.show_hover_info << L' '
            << settings.open_task_manager_on_click << L' ' << settings.show_tooltips << L' '
-           << settings.show_temperatures << L' ' << settings.always_show_readout;
+           << settings.show_temperatures << L' ' << settings.always_show_readout << L' '
+           << std::quoted(settings.monitor.stable_id);
     return stream.str();
 }
 std::optional<Settings> decode_settings(std::wstring_view text) {
@@ -82,7 +87,7 @@ std::optional<Settings> decode_settings(std::wstring_view text) {
     std::wstring name;
     unsigned version{}, edge{}, mode{}, scale{};
     stream >> name >> version >> edge;
-    if (!stream || name != L"Loadbar" || version < 1 || version > 13 || edge > 4) {
+    if (!stream || name != L"Loadbar" || version < 1 || version > 14 || edge > 4) {
         return std::nullopt;
     }
     if (version < 3) {
@@ -95,7 +100,7 @@ std::optional<Settings> decode_settings(std::wstring_view text) {
             stream >> ceiling;
         }
     }
-    stream >> std::quoted(result.monitor_id);
+    stream >> std::quoted(result.monitor.path);
     if (version < 3) {
         std::wstring old_disk;
         stream >> std::quoted(old_disk);
@@ -188,6 +193,12 @@ std::optional<Settings> decode_settings(std::wstring_view text) {
             return std::nullopt;
         }
         result.always_show_readout = readout != 0;
+    }
+    if (version >= 14) {
+        stream >> std::ws;
+        if (stream.peek() != L'"' || !(stream >> std::quoted(result.monitor.stable_id))) {
+            return std::nullopt;
+        }
     }
     // Validate old records before retiring ceilings/log mode. No old peak is inferred.
     if (version < 4 && !std::ranges::all_of(

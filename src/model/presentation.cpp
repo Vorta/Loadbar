@@ -5,6 +5,7 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <utility>
 
 namespace loadbar {
 Color component_icon_color(unsigned component) noexcept {
@@ -18,7 +19,7 @@ TemperatureAppearance temperature_appearance(unsigned component, double celsius)
         return result;
     }
     constexpr std::array colors{kSecondary, rgb(0xF2B840), rgb(0xFF623A), rgb(0xFF3456)};
-    result.text = colors[static_cast<std::size_t>(temperature_band(component, celsius))];
+    result.text = colors[std::to_underlying(temperature_band(component, celsius))];
     const auto blend = static_cast<float>(std::clamp((celsius - 60) / 30, 0.0, 1.0));
     result.icon = {std::lerp(result.icon.r, result.text.r, blend),
                    std::lerp(result.icon.g, result.text.g, blend),
@@ -45,7 +46,7 @@ bool visual_metric_changed(MetricView before, MetricView after, Clock::time_poin
             (a.value != b.value || a.unit != b.unit || a.session_peak != b.session_peak));
 }
 Palette gauge_palette(Gauge gauge) noexcept {
-    constexpr std::array<Palette, static_cast<std::size_t>(Gauge::count)> palettes{
+    constexpr std::array<Palette, std::to_underlying(Gauge::count)> palettes{
         {{rgb(0x55ABF7), rgb(0x1A2129), rgb(0x93CAFF)},
          {rgb(0x9C81F7), rgb(0x201F28), rgb(0xBFB1FF)},
          {rgb(0xD3BEFD), rgb(0x201F28), rgb(0xDECEFE)},
@@ -55,7 +56,7 @@ Palette gauge_palette(Gauge gauge) noexcept {
          {rgb(0xB9DF9B), rgb(0x1B231B), rgb(0xB9DF9B)},
          {rgb(0x36884D), rgb(0x1B231B), rgb(0x66BA7F)},
          {rgb(0x65C55B), rgb(0x1B231B), rgb(0x98E090)}}};
-    const auto index = static_cast<std::size_t>(gauge);
+    const auto index = std::to_underlying(gauge);
     return index < palettes.size() ? palettes[index] : Palette{};
 }
 Color tone(Color track, Color hue, double fraction) noexcept {
@@ -133,7 +134,7 @@ std::wstring ram_capacity_text(const Snapshot &snapshot, Clock::time_point now,
                                unsigned interval_ms) {
     const auto used = presented_metric(aged_metric(snapshot.ram_used_bytes, now, interval_ms));
     const auto percent = presented_metric(
-        aged_metric(snapshot.gauges[static_cast<std::size_t>(Gauge::ram)], now, interval_ms));
+        aged_metric(snapshot.gauges[std::to_underlying(Gauge::ram)], now, interval_ms));
     if (used.status != Status::valid || percent.status != Status::valid ||
         used.unit != Unit::bytes || !std::isfinite(used.value) || used.value < 0 ||
         snapshot.ram_total_bytes == 0 ||
@@ -224,19 +225,22 @@ std::wstring readout_quantity(MetricView source) {
     }
     return std::format(L"{:.1f}{}", value, units[unit]);
 }
-Readout component_readout(unsigned kind, std::size_t disk, const Snapshot &s,
-                          const Settings &settings, Clock::time_point now) {
-    Readout result;
+ReadoutValues component_readout_values(unsigned kind, std::size_t disk, const Snapshot &s,
+                                       const Settings &settings, Clock::time_point now) {
+    using State = ReadoutValue::State;
+    ReadoutValues result{};
     const auto shown = [&](MetricView m) {
         return presented_metric(aged_metric(m, now, settings.interval_ms));
     };
-    const auto part = [&](Gauge gauge, std::wstring_view prefix = L"") {
-        return ReadoutPart{std::wstring(prefix) +
-                               readout_quantity(shown(s.gauges[static_cast<std::size_t>(gauge)])),
-                           gauge_palette(gauge).text};
+    const auto number = [&](MetricView metric) {
+        const auto m = shown(metric);
+        return m.status == Status::valid && std::isfinite(m.value) && m.value >= 0
+                   ? ReadoutValue{m.value, m.unit, State::valid}
+                   : ReadoutValue{0, Unit::percent, State::unavailable};
     };
+    const auto gauge = [&](Gauge g) { return number(s.gauges[std::to_underlying(g)]); };
     if (kind == 0) {
-        result.primary = {L"—", kPrimary};
+        result.parts[0].state = State::unavailable;
         double total{}, p_total{}, e_total{};
         unsigned highest{}, lowest = std::numeric_limits<unsigned>::max();
         bool classified = true;
@@ -264,28 +268,70 @@ Readout component_readout(unsigned kind, std::size_t disk, const Snapshot &s,
             }
         }
         if (!s.processors.empty()) {
-            result.primary.text =
-                std::format(L"{:.0f}%", total / static_cast<double>(s.processors.size()));
+            result.parts[0] = {total / static_cast<double>(s.processors.size()), Unit::percent,
+                               State::valid};
         }
         if (classified && highest > lowest && p_count && e_count) {
-            result.secondary[0] = {std::format(L"P{:.0f}", p_total / static_cast<double>(p_count)),
-                                   kSecondary};
-            result.secondary[1] = {std::format(L"E{:.0f}", e_total / static_cast<double>(e_count)),
-                                   kSecondary};
+            result.parts[1] = {p_total / static_cast<double>(p_count), Unit::percent, State::valid};
+            result.parts[2] = {e_total / static_cast<double>(e_count), Unit::percent, State::valid};
         }
     } else if (kind == 1) {
-        result.primary = part(Gauge::ram);
-        const auto used = shown(s.ram_used_bytes);
-        const auto percent = shown(s.gauges[static_cast<std::size_t>(Gauge::ram)]);
+        result.parts[0] = gauge(Gauge::ram);
+        const auto used = number(s.ram_used_bytes);
+        result.parts[1].state = State::unavailable;
+        if (used.state == State::valid &&
+            shown(s.gauges[std::to_underlying(Gauge::ram)]).status == Status::valid &&
+            used.unit == Unit::bytes && s.ram_total_bytes > 0 &&
+            used.value <= static_cast<double>(s.ram_total_bytes)) {
+            result.parts[1] = used;
+            result.ram_total_bytes = s.ram_total_bytes;
+        }
+    } else if (kind == 2) {
+        result.parts[0] = gauge(Gauge::gpu_3d);
+        if (gpu_memory_visible(s)) {
+            result.parts[1] = number(s.gpu_memory_bytes);
+        }
+        result.parts[2] = gauge(Gauge::gpu_decode);
+    } else if (kind == 3 && disk < s.disks.size()) {
+        const auto &device = s.disks[disk];
+        result.parts = {number(device.active), number(device.read), number(device.write)};
+    } else if (kind == 4) {
+        result.parts[0] = gauge(Gauge::download);
+        result.parts[1] = gauge(Gauge::upload);
+    }
+    return result;
+}
+Readout component_readout(unsigned kind, const ReadoutValues &values) {
+    using State = ReadoutValue::State;
+    Readout result;
+    const auto part = [](ReadoutValue value, Gauge gauge, std::wstring_view prefix = L"") {
+        if (value.state == State::absent) {
+            return ReadoutPart{};
+        }
+        MetricView m;
+        m.value = value.value;
+        m.unit = value.unit;
+        m.status = value.state == State::valid ? Status::valid : Status::unavailable;
+        return ReadoutPart{std::wstring(prefix) + readout_quantity(m), gauge_palette(gauge).text};
+    };
+    const auto &[primary, secondary, third] = values.parts;
+    if (kind == 0) {
+        result.primary = {primary.state == State::valid ? std::format(L"{:.0f}%", primary.value)
+                                                        : L"—",
+                          kPrimary};
+        if (secondary.state == State::valid) {
+            result.secondary[0] = {std::format(L"P{:.0f}", secondary.value), kSecondary};
+            result.secondary[1] = {std::format(L"E{:.0f}", third.value), kSecondary};
+        }
+    } else if (kind == 1) {
+        result.primary = part(primary, Gauge::ram);
         std::wstring capacity = L"—";
-        if (used.status == Status::valid && percent.status == Status::valid &&
-            used.unit == Unit::bytes && std::isfinite(used.value) && used.value >= 0 &&
-            s.ram_total_bytes > 0 && used.value <= static_cast<double>(s.ram_total_bytes)) {
+        if (secondary.state == State::valid) {
             constexpr std::array units{L"G", L"T", L"P", L"E"};
+            const auto total = static_cast<double>(values.ram_total_bytes);
             double divisor = 1073741824.0;
             std::size_t unit{};
-            while (static_cast<double>(s.ram_total_bytes) / divisor >= 1024 &&
-                   unit + 1 < units.size()) {
+            while (total / divisor >= 1024 && unit + 1 < units.size()) {
                 divisor *= 1024;
                 ++unit;
             }
@@ -297,29 +343,26 @@ Readout component_readout(unsigned kind, std::size_t disk, const Snapshot &s,
                            ? std::format(L"{:.0f}", value)
                            : std::format(L"{:.1f}", value);
             };
-            capacity = number(used.value / divisor, false) + L"/" +
-                       number(static_cast<double>(s.ram_total_bytes) / divisor, true) +
-                       units.at(unit);
+            capacity = number(secondary.value / divisor, false) + L"/" +
+                       number(total / divisor, true) + units.at(unit);
         }
         result.secondary[0] = {std::move(capacity), gauge_palette(Gauge::ram).text};
     } else if (kind == 2) {
-        result.primary = part(Gauge::gpu_3d);
-        if (gpu_memory_visible(s)) {
-            result.secondary[0] = {readout_quantity(shown(s.gpu_memory_bytes)),
-                                   gauge_palette(Gauge::gpu_memory).text};
-        }
-        result.secondary[1] = part(Gauge::gpu_decode, L"▶");
-    } else if (kind == 3 && disk < s.disks.size()) {
-        result.primary = {readout_quantity(shown(s.disks[disk].active)),
-                          gauge_palette(Gauge::disk_active).text};
-        result.secondary[0] = {L"R" + readout_quantity(shown(s.disks[disk].read)),
-                               gauge_palette(Gauge::disk_read).text};
-        result.secondary[1] = {L"W" + readout_quantity(shown(s.disks[disk].write)),
-                               gauge_palette(Gauge::disk_write).text};
+        result.primary = part(primary, Gauge::gpu_3d);
+        result.secondary[0] = part(secondary, Gauge::gpu_memory);
+        result.secondary[1] = part(third, Gauge::gpu_decode, L"▶");
+    } else if (kind == 3) {
+        result.primary = part(primary, Gauge::disk_active);
+        result.secondary[0] = part(secondary, Gauge::disk_read, L"R");
+        result.secondary[1] = part(third, Gauge::disk_write, L"W");
     } else if (kind == 4) {
-        result.primary = part(Gauge::download, L"↓");
-        result.secondary[0] = part(Gauge::upload, L"↑");
+        result.primary = part(primary, Gauge::download, L"↓");
+        result.secondary[0] = part(secondary, Gauge::upload, L"↑");
     }
     return result;
+}
+Readout component_readout(unsigned kind, std::size_t disk, const Snapshot &s,
+                          const Settings &settings, Clock::time_point now) {
+    return component_readout(kind, component_readout_values(kind, disk, s, settings, now));
 }
 } // namespace loadbar

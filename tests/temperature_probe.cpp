@@ -17,7 +17,8 @@ int wmain(int argc, wchar_t **argv) {
         auto discovery = loadbar::discover_devices();
         const auto gpu = loadbar::select_device(discovery.catalog.gpus, L"");
         loadbar::Settings settings;
-        loadbar::TemperatureProviders provider;
+        loadbar::TemperatureCadence cadence;
+        loadbar::TemperatureProviders provider(cadence);
         provider.configure(discovery.catalog, gpu, settings, true,
                            discovery.disk_error.has_value());
         loadbar::Snapshot snapshot;
@@ -28,7 +29,7 @@ int wmain(int argc, wchar_t **argv) {
             if (sample) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
             }
-            provider.sample(snapshot, loadbar::Clock::now());
+            provider.sample(snapshot);
         }
         std::wcout << L"CPU: "
                    << loadbar::temperature_details(snapshot.cpu_temperature, loadbar::Clock::now(),

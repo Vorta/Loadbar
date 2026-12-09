@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace loadbar {
 void SessionPeaks::observe(Gauge direction, Metric &metric) {
@@ -37,12 +38,16 @@ void SessionPeaks::observe(Gauge direction, Metric &metric) {
     found->second.last = metric.timestamp;
     metric.session_peak = found->second.value;
 }
-void SessionPeaks::observe(Snapshot &snapshot) {
+void SessionPeaks::observe(Snapshot &snapshot, const Settings &settings) {
     for (auto &disk : snapshot.disks) {
-        observe(Gauge::disk_read, disk.read);
-        observe(Gauge::disk_write, disk.write);
+        if (disk_visible(disk.id, settings)) {
+            observe(Gauge::disk_read, disk.read);
+            observe(Gauge::disk_write, disk.write);
+        }
     }
-    observe(Gauge::download, snapshot.gauges[static_cast<std::size_t>(Gauge::download)]);
-    observe(Gauge::upload, snapshot.gauges[static_cast<std::size_t>(Gauge::upload)]);
+    if (settings.network_visible) {
+        observe(Gauge::download, snapshot.gauges[std::to_underlying(Gauge::download)]);
+        observe(Gauge::upload, snapshot.gauges[std::to_underlying(Gauge::upload)]);
+    }
 }
 } // namespace loadbar

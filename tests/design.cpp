@@ -1,6 +1,7 @@
 #include "model/geometry.hpp"
 #include "model/layout.hpp"
 #include "model/presentation.hpp"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -592,6 +593,31 @@ void edge_cpu_tests() {
     for (unsigned i = 0; i < cpus.size(); ++i) {
         cpus[i].efficiency_class = i < 8 ? 1U : 0U;
     }
+    auto partly_mapped = cpus;
+    partly_mapped.back().efficiency_class.reset();
+    partly_mapped.back().mapped = false;
+    for (const auto edge : {Edge::top, Edge::right, Edge::bottom, Edge::left}) {
+        const bool along_x = horizontal(edge);
+        for (const bool squares : {false, true}) {
+            auto display = graphics_only();
+            display.cpu_squares = squares;
+            const auto layout = make_layout(along_x ? 1400.0F : 60.0F, along_x ? 60.0F : 1400.0F,
+                                            edge, partly_mapped, 1, display, 2);
+            require(layout.fits && layout.cores.size() == partly_mapped.size(),
+                    "Incomplete classification still shows every logical processor");
+            const auto side = layout.cores.front().label.width;
+            for (const auto &core : layout.cores) {
+                require(near(core.label.width, side) && near(core.label.height, side),
+                        "A missing efficiency class gives the entire processor grid equal tiles");
+            }
+            require(std::ranges::any_of(layout.cores,
+                                        [&](const CoreBox &core) {
+                                            return core.processor == partly_mapped.size() - 1 &&
+                                                   !core.mapped;
+                                        }),
+                    "The neutral square grid preserves the unmapped thread identity");
+        }
+    }
     Settings settings{.always_show_readout = false};
     settings.cpu_squares = true;
     for (float thickness : {60.0F, 120.0F}) {
@@ -788,14 +814,14 @@ void run_design_tests() {
     require(cpu_summary(s, settings, {}) == L"CPU — incomplete", "Partial CPU data is explicit");
     auto legacy = decode_settings(
         L"Loadbar 1 4 0 5 1000 500 1073741824 131072000 131072000 \"m\" \"d\" \"g\" \"n\"");
-    require(legacy && legacy->legacy_percent == 5 && legacy->monitor_id == L"m",
+    require(legacy && legacy->legacy_percent == 5 && legacy->monitor.path == L"m",
             "Version one migration preserves choices and retires small ceilings");
     require(migrate_thickness(*legacy, {0, 0, 1920, 1080}, 144) && legacy->thickness == 40 &&
                 !legacy->legacy_percent,
             "Legacy percent converts once using monitor/DPI then applies the 40-DIP minimum");
     require(migrate_thickness(*legacy, {0, 0, 1080, 1920}, 192) && legacy->thickness == 40,
             "DIP thickness survives rotation and DPI change");
-    require(encode_settings(*legacy).starts_with(L"Loadbar 13 ") &&
+    require(encode_settings(*legacy).starts_with(L"Loadbar 14 ") &&
                 decode_settings(encode_settings(*legacy)) == legacy,
             "DIP-only schema persists migration");
     require(!decode_settings(

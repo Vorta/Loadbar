@@ -54,6 +54,7 @@ std::wstring metric_text(MetricView metric, ByteFormat format) {
     if (!std::isfinite(metric.value) || (metric.value < 0 && metric.unit != Unit::celsius)) {
         return status_text(Status::error);
     }
+    metric.value = shown.value;
     if (metric.unit == Unit::percent) {
         return std::format(L"{:.1f}%", metric.value);
     }
@@ -88,10 +89,12 @@ MetricView presented_metric(MetricView metric) noexcept {
         return std::isfinite(value) && (value >= 0 || metric.unit == Unit::celsius);
     };
     if (metric.status == Status::valid && usable(metric.value)) {
+        // Signed zero is the same displayed observation regardless of the native encoding.
+        result.value = metric.value == 0 ? 0.0 : metric.value;
         return result;
     }
     if (metric.retained && usable(metric.retained->value)) {
-        result.value = metric.retained->value;
+        result.value = metric.retained->value == 0 ? 0.0 : metric.retained->value;
         result.timestamp = metric.retained->timestamp;
         if (!result.session_peak) {
             result.session_peak = metric.retained->session_peak;

@@ -17,7 +17,7 @@ visible device graphics divide the remaining row width equally along the negotia
 Each logical processor has a separate tile, ordered by class on hybrid CPUs, then physical
 core and group/number. Hybrid rectangles keep proportional class widths; a performance-class tile
 spans two efficiency-class tile widths plus their gap, with 14/6-DIP reference heights.
-Uniform or unknown efficiency classes use equally sized squares, left-aligned within the
+Uniform or incompletely classified processors use equally sized squares, left-aligned within the
 CPU widget. A four-core/eight-thread CPU therefore shows eight squares. Squares use a single
 row whenever they fit at the 6-DIP readable minimum, otherwise wrap with 2-DIP reference gaps.
 Their side length fits the existing CPU band. The CPU widget ends at the grid, so a small

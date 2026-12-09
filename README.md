@@ -51,11 +51,12 @@ mode. Popup tooltips and temperatures remain independently controlled.
 
 ## Run Loadbar
 
-**Requires Windows 11 x64.** Download **[Loadbar 1.3.0](https://github.com/Vorta/Loadbar/releases/tag/v1.3.0)**.
-See the [release notes](docs/releases/1.3.0.md) for details and validation status.
+**Requires Windows 11 x64.** Download **[Loadbar 1.4.0](https://github.com/Vorta/Loadbar/releases/tag/v1.4.0)**.
+See the [release notes](docs/releases/1.4.0.md) for details and validation status.
 
 1. Run `Loadbar.exe`. Its notification-area icon may be in the overflow menu.
-2. Click the icon for **Settings**. Choose the monitor, edge, GPU and network interface.
+2. Right-click the tray icon or bar and choose **Settings / metric details…**.
+   Choose the monitor, edge, GPU and network interface.
    Hide GPU or Network, or uncheck individual drives, to give the remaining widgets more space.
    New drives are shown automatically. Allow a few samples for counters to warm up.
 3. Hover for readings and device details. Left-click the bar to open Task Manager;

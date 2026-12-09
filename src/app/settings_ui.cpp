@@ -7,8 +7,10 @@
 #include <array>
 #include <cmath>
 #include <format>
+#include <ranges>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace loadbar {
 namespace {
@@ -36,9 +38,14 @@ std::wstring edit_text(HWND control) {
     if (length < 0 || length > 1024) {
         return {};
     }
-    std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
-    const int copied = GetWindowTextW(control, text.data(), length + 1);
-    text.resize(static_cast<std::size_t>(std::max(0, copied)));
+    std::wstring text;
+    text.resize_and_overwrite(static_cast<std::size_t>(length) + 1,
+                              [&](wchar_t *data, std::size_t capacity) noexcept {
+                                  const int copied = GetWindowTextW(control, data, length + 1);
+                                  return copied > 0 && static_cast<std::size_t>(copied) < capacity
+                                             ? static_cast<std::size_t>(copied)
+                                             : std::size_t{};
+                              });
     return text;
 }
 } // namespace
@@ -117,8 +124,9 @@ void Application::create_settings() {
               WS_TABSTOP | BS_DEFPUSHBUTTON | BS_NOTIFY | BS_MULTILINE, kApplySettings);
         child(settings_window_, instance_, L"BUTTON", L"&Cancel",
               WS_TABSTOP | BS_NOTIFY | BS_MULTILINE, kCancelSettings);
-        child(settings_window_, instance_, L"BUTTON", L"&Retry monitoring",
-              WS_TABSTOP | BS_NOTIFY | BS_MULTILINE, 102);
+        const auto retry = child(settings_window_, instance_, L"BUTTON", L"&Retry monitoring",
+                                 WS_TABSTOP | BS_NOTIFY | BS_MULTILINE, 102);
+        ShowWindow(retry, SW_HIDE);
         child(settings_window_, instance_, L"BUTTON", L"Cl&ose",
               WS_TABSTOP | BS_NOTIFY | BS_MULTILINE, kCloseSettings);
         child(settings_content_, instance_, L"STATIC",
@@ -140,7 +148,7 @@ void Application::create_settings() {
         ListView_InsertColumn(list, 1, &column);
     }
 }
-void Application::show_settings(bool activate) {
+void Application::show_settings() {
     const bool populate = !settings_window_ || !IsWindowVisible(settings_window_);
     create_settings();
     if (!settings_window_) {
@@ -151,10 +159,10 @@ void Application::show_settings(bool activate) {
     }
     layout_settings();
     update_settings_status();
-    ShowWindow(settings_window_, activate ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
+    present_settings_(settings_window_, SW_SHOWNORMAL);
     update_details();
     schedule_refresh();
-    if (activate) {
+    if (IsWindowVisible(settings_window_)) {
         SetForegroundWindow(settings_window_);
         SetFocus(field(settings_content_, 0));
     }
@@ -166,7 +174,7 @@ void Application::populate_settings() {
     for (const auto *edge : {L"Automatic (orientation)", L"Left", L"Top", L"Right", L"Bottom"}) {
         SendMessageW(field(settings_content_, 3), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(edge));
     }
-    SendMessageW(field(settings_content_, 3), CB_SETCURSEL, static_cast<WPARAM>(settings_.edge), 0);
+    SendMessageW(field(settings_content_, 3), CB_SETCURSEL, std::to_underlying(settings_.edge), 0);
     SetWindowTextW(field(settings_content_, 4), std::format(L"{}", settings_.thickness).c_str());
     SetWindowTextW(field(settings_content_, 5), std::to_wstring(settings_.interval_ms).c_str());
     const auto combo = field(settings_content_, 6);
@@ -174,7 +182,7 @@ void Application::populate_settings() {
     for (const auto *text : {L"Start (left/top)", L"Center", L"End (right/bottom)"}) {
         SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     }
-    SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(settings_.alignment), 0);
+    SendMessageW(combo, CB_SETCURSEL, std::to_underlying(settings_.alignment), 0);
     CheckDlgButton(settings_content_, kCpuSquares,
                    settings_.cpu_squares ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(settings_content_, kTemperatures,
@@ -196,74 +204,150 @@ void Application::update_monitors(std::vector<Monitor> monitors) {
     }
     monitors_ = std::move(monitors);
     if (settings_content_ && field(settings_content_, 0)) {
-        populate_devices(false, true);
+        populate_monitors(false);
     }
 }
-void Application::populate_devices(bool committed, bool monitors_only) {
-    const int count = monitors_only ? 1 : 3;
+void Application::rebase_placement_settings(double previous_thickness,
+                                            const MonitorIdentity *previous) {
+    if (!settings_content_) {
+        return;
+    }
+    const auto control = field(settings_content_, 4);
+    if (previous_thickness != settings_.thickness &&
+        parse_setting_number(edit_text(control)) == previous_thickness) {
+        const bool was_populating = std::exchange(populating_settings_, true);
+        SetWindowTextW(control, std::format(L"{}", settings_.thickness).c_str());
+        populating_settings_ = was_populating;
+    }
+    if (previous) {
+        populate_monitors(false, previous);
+    } else {
+        update_settings_actions();
+    }
+}
+void Application::populate_monitors(bool committed, const MonitorIdentity *previous) {
+    const auto combo = field(settings_content_, 0);
+    if (!combo) {
+        return;
+    }
+    const bool was_populating = std::exchange(populating_settings_, true);
+    auto desired = settings_.monitor;
+    if (!committed) {
+        const auto row = selection(combo);
+        if (row >= 0 && static_cast<std::size_t>(row) < monitor_choices_.size()) {
+            desired = monitor_choices_[static_cast<std::size_t>(row)];
+        }
+        if (previous && desired == *previous) {
+            desired = settings_.monitor;
+        }
+    }
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    monitor_choices_.clear();
+    const auto add = [&](const MonitorIdentity &identity, const wchar_t *label) {
+        const auto row = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        if (row < 0) {
+            throw std::runtime_error("Add Settings monitor choice failed");
+        }
+        monitor_choices_.push_back(identity);
+        return static_cast<WPARAM>(row);
+    };
+    auto selected = add({}, L"Automatic — primary monitor");
+    const auto match = match_monitor(monitors_, desired);
+    for (const auto &[index, monitor] : std::views::enumerate(monitors_)) {
+        const auto row = static_cast<std::size_t>(index);
+        if (match_monitor(monitors_, monitor.identity) == row) {
+            // Catalog changes must not turn a clean choice into an unapplied draft.
+            if (match == row) {
+                selected = add(desired, monitor.label.c_str());
+            } else {
+                add(monitor.identity, monitor.label.c_str());
+            }
+        }
+    }
+    if (!desired.empty() && selected == 0) {
+        const auto path_changed_identity = [&](const Monitor &monitor) {
+            return !desired.stable_id.empty() && !monitor.identity.stable_id.empty() &&
+                   desired.stable_id != monitor.identity.stable_id &&
+                   same_device_path(desired.path, monitor.identity.path);
+        };
+        selected = add(desired, std::ranges::any_of(monitors_, path_changed_identity)
+                                    ? L"Saved monitor identity changed — select the display again"
+                                    : L"Saved selection — currently unavailable");
+    }
+    SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    populating_settings_ = was_populating;
+    update_settings_actions();
+}
+
+void Application::populate_devices(bool committed) {
     const bool was_populating = populating_settings_;
     populating_settings_ = true;
-    std::array<std::wstring, 3> selected{settings_.monitor_id, settings_.gpu_id,
-                                         settings_.network_id};
+    if (committed) {
+        populate_monitors(true);
+    }
+    std::array<std::wstring, 3> selected{L"", settings_.gpu_id, settings_.network_id};
     std::array visible{true, settings_.gpu_visible, settings_.network_visible};
     if (!committed) {
-        for (int i = 0; i < count; ++i) {
+        for (int i = 1; i < 3; ++i) {
             const int index = selection(field(settings_content_, i));
             const auto &ids = choice_ids_[static_cast<std::size_t>(i)];
             if (index >= 0 && static_cast<std::size_t>(index) < ids.size()) {
                 selected[static_cast<std::size_t>(i)] = ids[static_cast<std::size_t>(index)];
-                visible[static_cast<std::size_t>(i)] = i == 0 || index != 1;
+                visible[static_cast<std::size_t>(i)] = index != 1;
             }
         }
     }
-    for (int i = 0; i < count; ++i) {
+    for (int i = 1; i < 3; ++i) {
+        const auto slot = static_cast<std::size_t>(i);
         const auto combo = field(settings_content_, i);
+        const auto &devices = i == 1 ? catalog_->gpus : catalog_->networks;
+        const auto &preference = selected[slot];
+        const auto colliding = [&](std::wstring_view id) {
+            return std::ranges::count(devices, id, &Device::id) > 1;
+        };
+        const bool ambiguous = std::ranges::any_of(devices, [&](const Device &device) {
+            return device.id.empty() || colliding(device.id);
+        });
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        auto &identities = choice_ids_[static_cast<std::size_t>(i)];
+        auto &identities = choice_ids_[slot];
         identities.clear();
-        identities.emplace_back();
-        SendMessageW(combo, CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(i == 0 ? L"Automatic — primary monitor"
-                                                     : L"Automatic — only if unambiguous"));
-        if (i != 0) {
-            identities.push_back(selected[static_cast<std::size_t>(i)]);
-            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Hide"));
-        }
-        const auto add = [&](const std::wstring &id, const std::wstring &label) {
-            if (id.empty()) {
-                return;
+        const auto add = [&](const std::wstring &id, const wchar_t *label) {
+            const auto row = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+            if (row < 0) {
+                throw std::runtime_error("Add Settings device choice failed");
             }
             identities.push_back(id);
-            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         };
-        if (i == 0) {
-            for (const auto &monitor : monitors_) {
-                add(monitor.id, monitor.label);
+        add({}, ambiguous ? L"Automatic — devices with ambiguous identities are unavailable"
+                          : L"Automatic — only if unambiguous");
+        add(preference, L"Hide");
+        for (const auto &device : devices) {
+            if (device.id.empty() || colliding(device.id)) {
+                continue;
             }
-        } else {
-            const auto &devices = i == 1 ? catalog_->gpus : catalog_->networks;
-            for (const auto &device : devices) {
-                add(device.id, device.label);
+            if (std::ranges::count(devices, device.label, &Device::label) > 1) {
+                const auto earlier = std::ranges::count_if(devices, [&](const Device &peer) {
+                    return peer.label == device.label && peer.id < device.id;
+                });
+                const auto label = std::format(L"{} (adapter {})", device.label, earlier + 1);
+                add(device.id, label.c_str());
+            } else {
+                add(device.id, device.label.c_str());
             }
         }
         // Skip Hide when resolving a visible device; its identity is remembered, not a sentinel.
-        auto found = selected[static_cast<std::size_t>(i)].empty()
+        auto found = preference.empty()
                          ? identities.begin()
-                         : std::find(identities.begin() + (i == 0 ? 1 : 2), identities.end(),
-                                     selected[static_cast<std::size_t>(i)]);
+                         : std::find(identities.begin() + 2, identities.end(), preference);
         if (found == identities.end()) {
-            add(selected[static_cast<std::size_t>(i)], L"Saved selection — currently disconnected");
+            add(preference, colliding(preference) ? L"Saved selection — ambiguous identity"
+                                                  : L"Saved selection — currently disconnected");
             found = std::prev(identities.end());
         }
         SendMessageW(combo, CB_SETCURSEL,
-                     visible[static_cast<std::size_t>(i)]
-                         ? static_cast<WPARAM>(found - identities.begin())
-                         : 1,
-                     0);
+                     visible[slot] ? static_cast<WPARAM>(found - identities.begin()) : 1, 0);
     }
-    if (!monitors_only) {
-        populate_drives(committed);
-    }
+    populate_drives(committed);
     populating_settings_ = was_populating;
     update_settings_actions();
 }
@@ -556,12 +640,19 @@ void Application::ensure_visible(HWND control) {
 }
 SettingsDraft Application::settings_draft() const {
     SettingsDraft draft;
-    for (std::size_t i = 0; i < draft.device_ids.size(); ++i) {
-        const int index = selection(field(settings_content_, static_cast<int>(i)));
+    const auto monitor = selection(field(settings_content_, 0));
+    if (monitor < 0 || static_cast<std::size_t>(monitor) >= monitor_choices_.size()) {
+        draft.selections_valid = false;
+    } else {
+        draft.monitor = monitor_choices_[static_cast<std::size_t>(monitor)];
+    }
+    for (auto [index_in_draft, identity] : std::views::enumerate(draft.device_ids)) {
+        const auto i = static_cast<std::size_t>(index_in_draft) + 1;
+        const auto index = selection(field(settings_content_, static_cast<int>(i)));
         if (index < 0 || static_cast<std::size_t>(index) >= choice_ids_[i].size()) {
             draft.selections_valid = false;
         } else {
-            draft.device_ids[i] = choice_ids_[i][static_cast<std::size_t>(index)];
+            identity = choice_ids_[i][static_cast<std::size_t>(index)];
             if (i == 1) {
                 draft.gpu_visible = index != 1;
             }
@@ -610,18 +701,21 @@ void Application::update_settings_actions() {
         }
         EnableWindow(control, settings_dirty_);
     }
+    update_retry_action();
+}
+void Application::update_retry_action() {
     const auto retry = settings_control(102);
     const bool visible = recovery_.needed();
     if ((!visible || !recovery_.can_retry()) && GetFocus() == retry) {
         SetFocus(field(settings_content_, 0));
     }
-    EnableWindow(retry, recovery_.can_retry());
+    if ((IsWindowEnabled(retry) != FALSE) != recovery_.can_retry()) {
+        EnableWindow(retry, recovery_.can_retry());
+    }
     if (retry_visible_ != visible) {
         retry_visible_ = visible;
         ShowWindow(retry, visible ? SW_SHOWNA : SW_HIDE);
         layout_settings();
-    } else if (!visible) {
-        ShowWindow(retry, SW_HIDE);
     }
 }
 void Application::cancel_settings() {
@@ -650,39 +744,80 @@ void Application::apply_settings() {
 bool Application::commit_settings(Settings settings) {
     const bool preserve_draft = settings_dirty_;
     const auto previous = settings_;
+    const bool monitor_changed = settings.monitor != previous.monitor;
+    const bool placement_changed = monitor_changed || settings.edge != previous.edge ||
+                                   settings.thickness != previous.thickness ||
+                                   settings.cpu_squares != previous.cpu_squares ||
+                                   settings.always_show_readout != previous.always_show_readout ||
+                                   settings.gpu_visible != previous.gpu_visible ||
+                                   settings.network_visible != previous.network_visible ||
+                                   disk_widget_count(snapshot_.disks, settings) !=
+                                       disk_widget_count(snapshot_.disks, previous);
+    if (monitor_changed || (placement_changed && display_refresh_pending_)) {
+        update_monitors(read_monitors_());
+    }
+    if (monitor_changed && !settings.monitor.empty() &&
+        !match_monitor(monitors_, settings.monitor)) {
+        show_message_(settings_window_ ? settings_window_ : window_,
+                      L"The selected monitor is currently unavailable.",
+                      L"Loadbar — placement not applied", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    if (settings.thickness == previous.thickness) {
+        settings.legacy_percent = previous.legacy_percent;
+    }
+    if (placement_changed || settings.alignment != previous.alignment ||
+        settings.show_temperatures != previous.show_temperatures ||
+        settings.hidden_disks != previous.hidden_disks) {
+        renderer_.invalidate_tooltip_layout();
+        update_tooltip_activation();
+    }
     settings_ = std::move(settings);
+    if (monitor_changed) {
+        reset_placement_retry();
+    }
     ++observation_revision_;
-    place_bar();
-    if (recovery_.desktop) {
+    const auto previous_fallback = fallback_;
+    if (placement_changed) {
+        place_bar(monitor_changed ? Placement::apply_monitor : Placement::apply);
+    }
+    if (placement_changed && recovery_.desktop) {
         const auto failure = placement_error_;
         settings_ = previous;
+        fallback_ = previous_fallback;
         ++observation_revision_;
-        place_bar();
-        MessageBoxW(settings_window_ ? settings_window_ : window_, failure.c_str(),
-                    L"Loadbar — placement not applied", MB_OK | MB_ICONWARNING);
+        reset_placement_retry();
+        place_bar(Placement::apply);
+        show_message_(settings_window_ ? settings_window_ : window_, failure.c_str(),
+                      L"Loadbar — placement not applied", MB_OK | MB_ICONWARNING);
         update_settings_actions();
         return false;
     }
-    const auto saved = save_settings(settings_);
+    const auto saved = persist_settings_(settings_);
     settings_save_failed_ = !saved;
     if (!saved) {
-        MessageBoxW(settings_window_ ? settings_window_ : window_,
-                    error_text(saved.error()).c_str(),
-                    L"Loadbar — active settings could not be saved", MB_OK | MB_ICONWARNING);
+        show_message_(settings_window_ ? settings_window_ : window_,
+                      error_text(saved.error()).c_str(),
+                      L"Loadbar — active settings could not be saved", MB_OK | MB_ICONWARNING);
     }
     if (previous.show_tooltips != settings_.show_tooltips) {
         update_tooltip_activation();
     }
     if (collection_changed(previous, settings_)) {
-        reconfigure_worker(previous.interval_ms != settings_.interval_ms);
-    } else {
-        InvalidateRect(window_, nullptr, FALSE);
-        update_tooltip();
+        // Rate providers use their actual elapsed time, so cadence changes keep the baselines.
+        reconfigure_worker(false, DeviceRefresh::keep);
     }
+    if (render_allowed()) {
+        invalidate_bar_(window_, nullptr, FALSE);
+    }
+    update_tooltip();
     if (settings_content_) {
         if (!preserve_draft) {
             populate_settings();
         } else {
+            if (settings_.monitor != previous.monitor) {
+                populate_monitors(false, &previous.monitor);
+            }
             update_settings_actions();
         }
     }
@@ -692,56 +827,65 @@ bool Application::commit_settings(Settings settings) {
     schedule_refresh();
     return true;
 }
+std::wstring Application::status_notice() const {
+    if (recovery_.desktop) {
+        return L"Desktop placement failed. Change monitor, edge or size and Apply, or Retry "
+               L"monitoring.";
+    }
+    if (recovery_.sampling) {
+        return recovery_.restarting ? L"Monitoring is restarting."
+                                    : L"Monitoring stopped. Choose Retry monitoring.";
+    }
+    if (recovery_.tray) {
+        return L"Notification-area icon unavailable. Choose Retry monitoring.";
+    }
+    if (recovery_.rendering) {
+        return rendering_error_.empty() ? L"Rendering failed. Choose Retry monitoring."
+                                        : rendering_error_;
+    }
+    if (recovery_.session) {
+        return std::format(L"Windows session notifications unavailable (0x{:08X}). Choose Retry "
+                           L"monitoring.",
+                           session_error_);
+    }
+    if (settings_save_failed_) {
+        return L"Settings could not be saved. Current values are active for this session.";
+    }
+    if (fallback_) {
+        return L"Preferred monitor unavailable. Using the primary monitor.";
+    }
+    if (startup_monitor_deadline_) {
+        return L"Waiting for the preferred monitor.";
+    }
+    if (catalog_observed_ &&
+        ((settings_.gpu_visible && !find_device(catalog_->gpus, settings_.gpu_id)) ||
+         (settings_.network_visible && !find_device(catalog_->networks, settings_.network_id)))) {
+        return L"A GPU or network selection is unavailable. Choose a device in Settings.";
+    }
+    return {};
+}
 void Application::update_settings_status() {
     if (!settings_window_) {
         return;
     }
-    std::wstring text;
-    if (recovery_.desktop) {
-        text = L"Desktop placement failed. Change monitor, edge or size and Apply, or Retry "
-               L"monitoring.";
-    } else if (recovery_.sampling) {
-        text = recovery_.restarting ? L"Monitoring is restarting."
-                                    : L"Monitoring stopped. Choose Retry monitoring.";
-    } else if (recovery_.tray) {
-        text = L"Notification-area icon unavailable. Choose Retry monitoring.";
-    } else if (recovery_.rendering) {
-        text = rendering_error_.empty() ? L"Rendering failed. Choose Retry monitoring."
-                                        : rendering_error_;
-    } else if (settings_save_failed_) {
-        text = L"Settings could not be saved. Current values are active for this session.";
-    } else if (fallback_) {
-        text = L"Preferred monitor unavailable. Using the primary monitor.";
-    }
+    auto text = status_notice();
     const bool changed = text != settings_notice_;
-    settings_notice_ = std::move(text);
-    update_settings_actions();
+    update_retry_action();
     if (changed) {
+        settings_notice_ = std::move(text);
         SetWindowTextW(settings_control(kFooterStatus), settings_notice_.c_str());
-    }
-    ShowWindow(settings_control(kFooterStatus), settings_notice_.empty() ? SW_HIDE : SW_SHOWNA);
-    if (changed) {
+        ShowWindow(settings_control(kFooterStatus), settings_notice_.empty() ? SW_HIDE : SW_SHOWNA);
         layout_settings();
     }
 }
-void Application::reconfigure_worker(bool reset) {
+void Application::reconfigure_worker(bool reset, DeviceRefresh refresh) {
     if (worker_) {
         ++expected_generation_;
-        worker_->configure(settings_, paused_, reset);
-        if (reset) {
-            set_snapshot_status(snapshot_, Status::warming_up,
-                                L"Priming after configuration or resume");
-        }
-        ++observation_revision_;
-        if (!paused_ && IsWindowVisible(window_)) {
-            InvalidateRect(window_, nullptr, FALSE);
-        }
-        update_tooltip();
-        schedule_refresh();
+        worker_->configure(settings_, paused_, reset, refresh);
     }
 }
 void Application::update_details() {
-    if (!settings_window_ || !IsWindowVisible(settings_window_) || IsIconic(settings_window_)) {
+    if (!settings_window_ || !readings_visible_(settings_window_) || IsIconic(settings_window_)) {
         return;
     }
     const auto list = GetDlgItem(settings_content_, kDetailsControl);

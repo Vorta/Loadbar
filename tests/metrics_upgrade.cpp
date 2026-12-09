@@ -283,9 +283,10 @@ void peak_tests() {
     require(m.session_peak == 200 && m.status == Status::error, "Zero interval cannot raise peak");
     // Production collector replacement borrows application-owned state, never creates a new scale.
     {
-        DiskInventory disks;
+        DeviceInventory disks;
         CpuSamples processors;
-        Collector replacement(peaks, disks, processors);
+        TemperatureCadence cadence;
+        Collector replacement(disks, processors, cadence);
     }
     m = rate(100, L"disk-a", 10);
     peaks.observe(Gauge::disk_read, m);
@@ -333,7 +334,7 @@ void migration_tests() {
                     migrated->alignment == Alignment::end && migrated->gpu_id == L"gpu" &&
                     migrated->network_id == L"nic",
                 "Legacy scale retirement retains placement/devices/appearance");
-        require(migrated && encode_settings(*migrated).starts_with(L"Loadbar 13 ") &&
+        require(migrated && encode_settings(*migrated).starts_with(L"Loadbar 14 ") &&
                     decode_settings(encode_settings(*migrated)) == migrated,
                 "Migrated choices round trip without persisted peaks");
     }

@@ -121,6 +121,7 @@ void network_backoff() {
     unsigned calls{};
     bool fail = true, connected = true;
     std::uint64_t bytes{};
+    constexpr InterfaceBinding first{1, {1, 0, 0, {}}}, second{2, {1, 0, 0, {}}};
     NetworkProvider provider(
         [&](std::uint64_t) -> Result<InterfaceCounters> {
             ++calls;
@@ -128,44 +129,72 @@ void network_backoff() {
             if (fail) {
                 return std::unexpected(Error{L"Injected NIC error", ERROR_GEN_FAILURE});
             }
-            return InterfaceCounters{bytes, bytes / 2, connected};
+            return InterfaceCounters{bytes, bytes / 2, first.guid, connected};
         },
         [&] { return now; });
     for (auto delay : {1s, 2s, 4s, 8s, 16s, 30s, 30s}) {
         const auto before = calls;
-        const auto result = provider.sample(1);
+        const auto result = provider.sample(first);
         require(!result && result.error().code == ERROR_GEN_FAILURE && calls == before + 1,
                 "NIC error performs exactly one scheduled read");
         now += delay - 1ms;
-        const auto held = provider.sample(1);
+        const auto held = provider.sample(first);
         require(!held && held.error().operation == L"Injected NIC error" && calls == before + 1,
                 "Backoff preserves native error and suppresses reads before deadline");
         now += 1ms;
     }
     fail = false;
-    auto result = provider.sample(1);
+    auto result = provider.sample(first);
     require(result && (*result)[0].status == Status::warming_up,
             "First success after failure only primes");
     now += 900ms;
     bytes = 200;
-    result = provider.sample(1);
+    result = provider.sample(first);
     require(result && (*result)[0].value == 200 && (*result)[1].value == 100,
             "Recovery uses completed observations and excludes failure interval");
     fail = true;
-    require(!provider.sample(1), "Start a new failure episode");
+    require(!provider.sample(first), "Start a new failure episode");
     const auto before = calls;
-    require(!provider.sample(2) && calls == before + 1,
+    require(!provider.sample(second) && calls == before + 1,
             "Interface identity change cancels the old retry deadline");
     provider.reset();
     fail = false;
-    require(provider.sample(2).value()[0].status == Status::warming_up && calls == before + 2,
+    require(provider.sample(second).value()[0].status == Status::warming_up && calls == before + 2,
             "Explicit reset immediately retries and primes");
     connected = false;
-    require(provider.sample(2).value()[0].status == Status::unavailable,
+    require(provider.sample(second).value()[0].status == Status::unavailable,
             "Successful disconnected reads remain unavailable");
     connected = true;
-    require(provider.sample(2).value()[0].status == Status::warming_up,
+    require(provider.sample(second).value()[0].status == Status::warming_up,
             "Reconnect primes without API-error backoff");
+}
+void recycled_network_luid() {
+    auto now = Clock::time_point{} + 1s;
+    constexpr InterfaceBinding first{11, {1, 0, 0, {}}}, second{11, {2, 0, 0, {}}};
+    InterfaceCounters counters{1000, 500, first.guid, true};
+    NetworkProvider provider([&](std::uint64_t) -> Result<InterfaceCounters> { return counters; },
+                             [&] { return now; });
+    const auto baseline = provider.sample(first);
+    require(baseline && (*baseline)[0].status == Status::warming_up &&
+                (*baseline)[1].status == Status::warming_up,
+            "The original NIC primes both directions");
+    now += 1s;
+    counters = {5000, 2500, second.guid, true};
+    const auto mismatch = provider.sample(first);
+    require(!mismatch && mismatch.error().code == ERROR_RETRY,
+            "Increasing bytes on a recycled LUID cannot update the old interface");
+    now += 1s;
+    counters = {2000, 1000, first.guid, true};
+    const auto recovered = provider.sample(first);
+    require(recovered && (*recovered)[0].status == Status::warming_up &&
+                (*recovered)[1].status == Status::warming_up,
+            "Both baselines reset after a GUID mismatch");
+    now += 1s;
+    counters = {6000, 3000, second.guid, true};
+    const auto rebound = provider.sample(second);
+    require(rebound && (*rebound)[0].status == Status::warming_up &&
+                (*rebound)[1].status == Status::warming_up,
+            "Selecting a new GUID for the same LUID starts an independent baseline");
 }
 void aggregation_workspace() {
     EngineAggregation workspace;
@@ -222,5 +251,6 @@ void telemetry_optimization_tests() {
     gpu_cache();
     catalog_equivalence();
     network_backoff();
+    recycled_network_luid();
     aggregation_workspace();
 }

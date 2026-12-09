@@ -67,7 +67,7 @@ enum class Gauge : std::uint8_t {
     count
 };
 // Fixed families live in gauges; each physical disk owns its metrics below.
-constexpr std::size_t kGaugeCount = static_cast<std::size_t>(Gauge::disk_read);
+constexpr std::size_t kGaugeCount = std::to_underlying(Gauge::disk_read);
 struct DiskReading {
     std::wstring id, label;
     Metric read{0, Status::unavailable, Unit::bytes_per_second, {}, {}, L"Disk counter absent"};
@@ -189,22 +189,6 @@ template <class T> class Latest {
         std::lock_guard lock(mutex_);
         pending_ = false;
         return std::exchange(value_, std::nullopt);
-    }
-    // Failure publication marks the newest pending observation instead of replacing it
-    // with an empty snapshot. The mutation must not call providers, graphics or Shell APIs.
-    template <class Mutate, class Notify> bool update_pending(Mutate &&mutate, Notify &&notify) {
-        std::lock_guard lock(mutex_);
-        if (closed_) {
-            return true;
-        }
-        if (!value_) {
-            return false;
-        }
-        mutate(*value_);
-        if (!pending_) {
-            pending_ = notify();
-        }
-        return true;
     }
     void close() {
         std::lock_guard lock(mutex_);

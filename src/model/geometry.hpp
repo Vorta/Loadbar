@@ -12,7 +12,7 @@ struct Rect {
     bool operator==(const Rect &) const = default;
 };
 struct Monitor {
-    std::wstring id;
+    MonitorIdentity identity;
     std::wstring label;
     Rect bounds;
     unsigned dpi{96};
@@ -23,9 +23,14 @@ struct MonitorSelection {
     std::size_t index{};
     bool fallback{};
 };
+[[nodiscard]] bool same_device_path(std::wstring_view left, std::wstring_view right) noexcept;
+// Ambiguity and a conflicting stable identity both fail closed.
+[[nodiscard]] std::optional<std::size_t> match_monitor(std::span<const Monitor> monitors,
+                                                       const MonitorIdentity &preference);
 [[nodiscard]] std::optional<MonitorSelection> select_monitor(std::span<const Monitor> monitors,
-                                                             std::wstring_view preference);
+                                                             const MonitorIdentity &preference);
 [[nodiscard]] bool valid_rect(Rect rect) noexcept;
+[[nodiscard]] bool matches_display_source(Rect desktop, Rect surface, bool quarter_turn) noexcept;
 [[nodiscard]] std::optional<Rect> fit_window(Rect suggested, Rect work_area) noexcept;
 [[nodiscard]] bool horizontal(Edge edge) noexcept;
 [[nodiscard]] Edge resolve_edge(Edge preference, Rect monitor) noexcept;

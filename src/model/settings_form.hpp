@@ -6,7 +6,8 @@
 
 namespace loadbar {
 struct SettingsDraft {
-    std::array<std::wstring, 3> device_ids;
+    MonitorIdentity monitor;
+    std::array<std::wstring, 2> device_ids;
     int edge{}, alignment{};
     std::wstring thickness, interval;
     bool selections_valid{true};
@@ -18,15 +19,16 @@ struct SettingsDraft {
     HiddenDiskIds hidden_disks;
 };
 [[nodiscard]] std::optional<Settings> settings_from_draft(const SettingsDraft &draft);
+[[nodiscard]] std::optional<double> parse_setting_number(const std::wstring &text);
 [[nodiscard]] bool settings_dirty(const SettingsDraft &draft, const Settings &applied);
 
 struct SettingsRecovery {
-    bool sampling{}, restarting{}, desktop{}, tray{}, rendering{};
+    bool sampling{}, restarting{}, desktop{}, tray{}, rendering{}, session{};
     [[nodiscard]] bool needed() const noexcept {
-        return sampling || desktop || tray || rendering;
+        return sampling || desktop || tray || rendering || session;
     }
     [[nodiscard]] bool can_retry() const noexcept {
-        return needed() && !restarting;
+        return desktop || tray || rendering || session || (sampling && !restarting);
     }
 };
 struct ControlBounds {

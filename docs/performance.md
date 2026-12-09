@@ -1,11 +1,129 @@
 # Performance
 
-**The final 1.3.0 Release executable has a fresh ten-minute passive observation and an
-independent performance review in [the 1.3.0 evidence](performance-review-1.3.0.md).** At the
-existing 250 ms cadence with readouts off, it measured **12.51 ms/s CPU**, **67.09 MiB median
-private bytes** and **72.88 MiB median working set**. Memory and resource counts were stable
-over the interval. CPU/private memory exceeded the provisional targets in this configuration;
-the controlled 1-Hz gate, readout-on measurements and one-hour soak remain pending.
+## v1.4.0 passive baseline
+
+On 2026-12-09, an observer collected 121 samples over 601.90 seconds after 30 seconds
+of warmup. The running process matched the pre-review Release candidate at SHA-256
+`034fc8442ac72d4ef4d9e2731b5e777e8e32ed695e20355d8d3699fb0ded38df`.
+The hash and settings matched at both endpoints. Builds and analysis waited until the
+observation finished.
+
+The host ran Windows 11 Pro build 26300.10248 with an Intel Core Ultra 9 275HX
+(24 logical processors). The visible bar was 2160 × 90 pixels at 144 DPI, Top edge,
+60 DIPs and 250 ms sampling. CPU squares, temperatures, GPU and network were enabled.
+No disks were hidden. Always show readout and tooltips were off. Settings was hidden.
+The module snapshot included NVIDIA `nvwgf2umx.dll` 32.0.16.2147.
+
+| Measure | Observed |
+| --- | --- |
+| Process CPU | 6,812.5 ms total, 11.32 ms/s, 1.132% of one logical processor, 0.0472% normalized across 24 |
+| Private bytes | 68.65 MiB median, 68.62–68.65 MiB |
+| Working set | 56.67 MiB median, 56.63–56.73 MiB |
+| Handles and threads | 510–515 handles and 11–12 threads, with endpoints at 514 and 12 |
+| GDI and USER objects | 54 GDI throughout and 69–70 USER, with endpoints at 70 |
+| Process I/O | Zero additional read/write operations and bytes. Other I/O increased by 12,572 operations and 10,846,392 bytes. |
+
+This was uncontrolled desktop activity at 4 Hz in one orientation. The CPU and private
+bytes figures exceeded the provisional 1 Hz targets. No causal comparison or gate result
+can be drawn. Other process I/O is unclassified. Five-second polling can miss peaks.
+GPU/DWM attribution, paint cadence, the controlled comparison and one-hour soak remain
+pending. The observer and its redacted evidence are under ignored `out/`.
+
+```powershell
+& ./out/measure-loadbar-1.4.0-baseline.ps1 -TargetProcessId 47364 -WarmupSeconds 30 -DurationSeconds 600
+python out/summarize-performance-1.4.0-baseline.py
+```
+
+### Offscreen layout allocation check
+
+The layout model now sorts processor identities once per layout or thickness calculation.
+Fit probes compute row bands from class counts and build tile geometry only at the selected
+size. A Release scratch observer counted allocations during 36 identical calls to
+`minimum_thickness` and `make_layout` per fixture. Each fixture covered four edges,
+three edge lengths, and three text scales with CPU squares and two disks enabled.
+
+| Fixture | Allocations before → after | Requested bytes before → after |
+| --- | ---: | ---: |
+| 24 uniform threads | 18,368 → 396 | 5,930,944 → 181,440 |
+| 24 hybrid threads | 26,032 → 540 | 8,317,920 → 182,304 |
+| 128 hybrid threads | 42,346 → 526 | 54,256,570 → 666,748 |
+
+Minimum thickness and aggregate geometry digests matched across the replay. These totals
+count requested allocation sizes across the replay, with no inference about process working
+set or CPU on the desktop. The harness and outputs are in `out/v140-review/`.
+
+### Collection and build work removed
+
+The collector applies visibility, selection and cadence changes against the cached device
+inventory. Startup, device changes, resume and the 30-second periodic refresh still scan.
+Deterministic worker tests verify that applying settings keeps the scan count unchanged
+and a hardware refresh advances it. A display or generic device notification rebinds only
+providers whose discovery changed. Cadence changes keep elapsed-time counter baselines.
+Fake-clock tests also verify that interval changes, visibility changes, resume and worker
+replacement respect each thermal provider's minimum period, even when an earlier provider
+in the same sample takes longer than usual. Disk discovery no longer probes the system volume.
+That probe set a preference that the all-disks display never used and allocated
+at least 256 KiB of scratch space per successful scan. Disk snapshots skip four temporary
+diagnostic strings per device while the counter and temperature passes populate their values.
+Disabled thermal sources leave their last-valid values in the continuity cache and skip
+their per-sample diagnostic construction and copies.
+
+GPU memory queries require verified adapter-wide scope and a nonzero capacity for that
+segment. Fake providers verify that an unusable segment issues no counter call, while
+3D, decode and a supported memory segment continue to collect.
+PDH reuses a warmed array buffer for the first read. A sizing probe runs only on cold
+start or when the supplied buffer no longer fits. The fake PDH tests count two calls for
+the cold read, one for the unchanged array, and three to recover from buffer growth.
+
+### Rendering and UI work removed
+
+The renderer checks only visible disk geometry, synchronizes indices when hidden rows
+move, and skips byte-only redraws when the associated numeric display is inactive.
+Redraw checks use no per-sample heap bitmap. Hover rendering reuses DirectWrite
+measurements, and unchanged rounded temperatures reuse their cached text. Each
+always-visible readout now formats text only when that component's displayed inputs
+change. A Release comparison produced identical bytes for all 254 existing PNG fixtures.
+Offscreen regression tests cover hidden disks, reordered tooltip targets and formatting
+counts for changes limited to one component. The Direct2D window target still draws the
+whole strip for each scheduled paint. A retained surface would require a separate
+memory and presentation comparison on the live desktop.
+
+The offscreen image comparison used the `loadbar-rendering` test in
+`out/build/perf-render-baseline` and `out/build/windows-x64-release`. The PNG filenames
+and SHA-256 hashes were compared across their `render-fixtures` directories. The final
+comparison is recorded in `out/v140-review/final-png-equivalence.log`.
+
+Hidden views disarm freshness timers. Duplicate desktop events coalesce, and applying
+a presentation preference leaves monitor discovery and AppBar negotiation alone when
+geometry is unaffected. Hidden-window tests check the relevant wakeup and Shell-call counts.
+A native tooltip callback supplies fresh text before the popup opens. After auto-pop, a
+stationary cursor causes no further tooltip formatting or age wakeups.
+
+### Development build work removed
+
+The application and hidden Settings tests share the same two app object files. The
+compile database has one entry for each source, so clang-tidy visits each once.
+The format check sends a bounded file list to clang-format instead of starting one
+process per source file.
+
+## Earlier 1.3.0 measurements
+
+**The 1.3.0 evidence now includes a second ten-minute observation of the same process after
+nearly twelve hours, plus the independent performance review.** See the
+[full measurements and comparison](performance-review-1.3.0.md).
+
+On 2026-10-10, at the existing 250 ms cadence with readouts off, the follow-up measured
+**11.27 ms/s CPU**, **67.72 MiB median private bytes** and **68.03 MiB median working set**.
+At the final sample the process was 11 hours 54 minutes old. Compared with the previous
+evening's final endpoint, private memory was **648 KiB higher**, GDI objects increased by
+one, and handles, threads and USER objects were unchanged. No sustained upward resource
+trend was observed during the new window; the overnight gap was not continuously monitored.
+
+The earlier window measured 12.51 ms/s CPU, 67.09 MiB median private bytes and 72.88 MiB
+median working set. The executable is identical and workloads were uncontrolled, so these
+are observations, not an optimization comparison. CPU/private memory still exceeded the
+provisional targets in the 4-Hz configuration. The controlled 1-Hz gate, readout-on measurements
+and continuous one-hour soak/reconfiguration remain pending.
 
 ## Historical 1.2.0 observation
 

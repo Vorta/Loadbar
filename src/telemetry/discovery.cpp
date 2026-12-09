@@ -103,45 +103,6 @@ Result<std::vector<Processor>> cpu_topology(const CpuTopologyRead &read) {
     }
     return processors;
 }
-std::optional<DWORD> system_disk() {
-    std::vector<wchar_t> windows(32768), root(32768), volume(32768);
-    const auto length = GetWindowsDirectoryW(windows.data(), static_cast<UINT>(windows.size()));
-    if (!length || length >= windows.size() ||
-        !GetVolumePathNameW(windows.data(), root.data(), static_cast<DWORD>(root.size())) ||
-        !GetVolumeNameForVolumeMountPointW(root.data(), volume.data(),
-                                           static_cast<DWORD>(volume.size()))) {
-        return std::nullopt;
-    }
-    std::wstring path = volume.data();
-    if (path.ends_with(L'\\')) {
-        path.pop_back();
-    }
-    Handle handle(CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_EXISTING, 0, nullptr));
-    if (!handle) {
-        return std::nullopt;
-    }
-    std::vector<std::byte> storage(65536);
-    DWORD bytes{};
-    if (!DeviceIoControl(handle.get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
-                         storage.data(), static_cast<DWORD>(storage.size()), &bytes, nullptr) ||
-        bytes < sizeof(VOLUME_DISK_EXTENTS)) {
-        return std::nullopt;
-    }
-    const auto *extents = reinterpret_cast<const VOLUME_DISK_EXTENTS *>(storage.data());
-    if (!extents->NumberOfDiskExtents ||
-        extents->NumberOfDiskExtents >
-            (bytes - offsetof(VOLUME_DISK_EXTENTS, Extents)) / sizeof(DISK_EXTENT)) {
-        return std::nullopt;
-    }
-    const DWORD disk = extents->Extents[0].DiskNumber;
-    for (DWORD i = 1; i < extents->NumberOfDiskExtents; ++i) {
-        if (extents->Extents[i].DiskNumber != disk) {
-            return std::nullopt;
-        }
-    }
-    return disk;
-}
 Result<Device> disk_device(HDEVINFO devices, SP_DEVICE_INTERFACE_DATA &interface_data) {
     DWORD bytes{};
     const auto sized =
@@ -192,7 +153,7 @@ Result<Device> disk_device(HDEVINFO devices, SP_DEVICE_INTERFACE_DATA &interface
                                           static_cast<DWORD>(sizeof(label)), nullptr);
     }
     // Device instance IDs are mandatory; friendly labels are optional bounded metadata.
-    if (!identity[0] || std::ranges::find(identity, L'\0') == identity.end()) {
+    if (!identity[0] || !std::ranges::contains(identity, L'\0')) {
         return std::unexpected(Error{L"Disk instance identity data", ERROR_INVALID_DATA});
     }
     label.back() = L'\0';
@@ -216,24 +177,22 @@ Result<std::vector<Device>> disks() {
                                                data);
         },
         disk_device, [](HDEVINFO devices) { SetupDiDestroyDeviceInfoList(devices); }};
-    auto result = discover_disks(api);
-    if (result) {
-        const auto preferred = system_disk();
-        for (auto &device : *result) {
-            device.preferred = preferred && *preferred == device.runtime_id;
-        }
-    }
-    return result;
+    return discover_disks(api);
 }
-std::vector<Device> networks() {
+Result<std::vector<Device>> networks(std::optional<Error> &route_error) {
     MIB_IF_TABLE2 *raw{};
-    if (GetIfTable2(&raw) != NO_ERROR) {
-        return {};
+    if (const auto code = GetIfTable2(&raw); code != NO_ERROR) {
+        return std::unexpected(Error{L"GetIfTable2", code});
     }
     const std::unique_ptr<MIB_IF_TABLE2, MibDeleter> table(raw);
+    if (!table) {
+        return std::unexpected(
+            Error{L"GetIfTable2 did not return an interface table", ERROR_INVALID_DATA});
+    }
     std::set<std::uint64_t> default_routes;
     MIB_IPFORWARD_TABLE2 *routes_raw{};
-    if (GetIpForwardTable2(AF_UNSPEC, &routes_raw) == NO_ERROR) {
+    if (const auto code = GetIpForwardTable2(AF_UNSPEC, &routes_raw);
+        code == NO_ERROR && routes_raw) {
         const std::unique_ptr<MIB_IPFORWARD_TABLE2, MibDeleter> routes(routes_raw);
         for (ULONG i = 0; i < routes->NumEntries; ++i) {
             const auto &route = routes->Table[i];
@@ -241,6 +200,8 @@ std::vector<Device> networks() {
                 default_routes.insert(route.InterfaceLuid.Value);
             }
         }
+    } else if (code != ERROR_NOT_FOUND) {
+        route_error = Error{L"GetIpForwardTable2", code == NO_ERROR ? ERROR_INVALID_DATA : code};
     }
     std::vector<Device> result;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
@@ -249,8 +210,9 @@ std::vector<Device> networks() {
             continue;
         }
         std::array<wchar_t, 40> guid{};
-        if (!StringFromGUID2(row.InterfaceGuid, guid.data(), static_cast<int>(guid.size()))) {
-            continue;
+        if (row.InterfaceGuid == GUID{} ||
+            !StringFromGUID2(row.InterfaceGuid, guid.data(), static_cast<int>(guid.size()))) {
+            return std::unexpected(Error{L"GetIfTable2 interface identity", ERROR_INVALID_DATA});
         }
         Device device;
         device.kind = DeviceKind::network;
@@ -273,25 +235,41 @@ std::uint64_t luid_value(LUID luid) {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(luid.HighPart)) << 32U) |
            luid.LowPart;
 }
-std::vector<Device> gpus() {
+Result<std::vector<Device>> gpus() {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        return {};
+    if (const auto code = CreateDXGIFactory1(IID_PPV_ARGS(&factory)); FAILED(code)) {
+        return std::unexpected(Error{L"CreateDXGIFactory1", static_cast<DWORD>(code)});
+    }
+    if (!factory) {
+        return std::unexpected(
+            Error{L"CreateDXGIFactory1 did not return a factory", ERROR_INVALID_DATA});
     }
     Microsoft::WRL::ComPtr<IDXCoreAdapterFactory> core_factory;
     DXCoreCreateAdapterFactory(IID_PPV_ARGS(&core_factory));
     std::vector<Device> result;
-    for (UINT index = 0; index < 256; ++index) {
+    constexpr UINT limit = 256;
+    for (UINT index = 0; index <= limit; ++index) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) {
+        const auto enumerated = factory->EnumAdapters1(index, &adapter);
+        if (enumerated == DXGI_ERROR_NOT_FOUND) {
             break;
         }
+        if (FAILED(enumerated)) {
+            return std::unexpected(
+                Error{L"IDXGIFactory1::EnumAdapters1", static_cast<DWORD>(enumerated)});
+        }
+        if (index == limit) {
+            return std::unexpected(Error{L"GPU discovery enumeration limit", ERROR_MORE_DATA});
+        }
         if (!adapter) {
-            continue;
+            return std::unexpected(Error{L"IDXGIFactory1::EnumAdapters1 did not return an adapter",
+                                         ERROR_INVALID_DATA});
         }
         DXGI_ADAPTER_DESC1 info{};
-        if (FAILED(adapter->GetDesc1(&info)) ||
-            (info.Flags & static_cast<UINT>(DXGI_ADAPTER_FLAG_SOFTWARE))) {
+        if (const auto code = adapter->GetDesc1(&info); FAILED(code)) {
+            return std::unexpected(Error{L"IDXGIAdapter1::GetDesc1", static_cast<DWORD>(code)});
+        }
+        if (info.Flags & static_cast<UINT>(DXGI_ADAPTER_FLAG_SOFTWARE)) {
             continue;
         }
         Device device;
@@ -304,7 +282,8 @@ std::vector<Device> gpus() {
         DISPLAYCONFIG_ADAPTER_NAME name{{DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME}};
         name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof(name), info.AdapterLuid,
                        0};
-        if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS) {
+        if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS &&
+            name.adapterDevicePath[0]) {
             device.id = name.adapterDevicePath;
         } else {
             device.id = std::format(L"hardware:{:x}:{:x}:{:x}:{:x}", info.VendorId, info.DeviceId,
@@ -327,6 +306,9 @@ std::vector<Device> gpus() {
             device.memory_scope_known = kind_known && count_known && physical_count == 1;
         }
         result.push_back(std::move(device));
+    }
+    if (!factory->IsCurrent()) {
+        return std::unexpected(Error{L"GPU inventory changed during discovery", ERROR_RETRY});
     }
     std::uint64_t largest{};
     for (const auto &device : result) {
@@ -365,7 +347,7 @@ Result<std::vector<Device>> discover_disks(const DiskDiscoveryApi &api) {
             return std::unexpected(device.error());
         }
         if (device->kind != DeviceKind::disk || device->id.empty() || device->id.size() >= 1024 ||
-            device->id.find(L'\0') != std::wstring::npos) {
+            device->id.contains(L'\0')) {
             return std::unexpected(Error{L"Disk discovery identity data", ERROR_INVALID_DATA});
         }
         const auto existing = std::ranges::find_if(result, [&](const Device &other) {
@@ -404,28 +386,46 @@ Discovery discover_devices() {
         discovery.disk_error = Error{L"Disk discovery exception", ERROR_UNHANDLED_EXCEPTION};
     }
     try {
-        catalog.networks = networks();
+        auto found = networks(discovery.route_error);
+        if (found) {
+            catalog.networks = std::move(*found);
+        } else {
+            discovery.network_error = std::move(found.error());
+        }
     } catch (...) {
-        catalog.detail += L"Network discovery error. ";
+        discovery.network_error = Error{L"Network discovery exception", ERROR_UNHANDLED_EXCEPTION};
     }
     try {
-        catalog.gpus = gpus();
+        auto found = gpus();
+        if (found) {
+            catalog.gpus = std::move(*found);
+        } else {
+            discovery.gpu_error = std::move(found.error());
+        }
     } catch (...) {
-        catalog.detail += L"GPU discovery error. ";
+        discovery.gpu_error = Error{L"GPU discovery exception", ERROR_UNHANDLED_EXCEPTION};
     }
     return discovery;
 }
-std::optional<Device> select_device(const std::vector<Device> &devices,
-                                    const std::wstring &preference) {
-    std::optional<Device> result;
+const Device *find_device(std::span<const Device> devices, std::wstring_view preference) noexcept {
+    const Device *result = nullptr;
     for (const auto &device : devices) {
         if (preference.empty() ? device.preferred : device.id == preference) {
             if (result) {
-                return std::nullopt;
+                return nullptr;
             }
-            result = device;
+            result = &device;
         }
     }
+    if (!result || result->id.empty() ||
+        (preference.empty() && std::ranges::count(devices, result->id, &Device::id) != 1)) {
+        return nullptr;
+    }
     return result;
+}
+std::optional<Device> select_device(const std::vector<Device> &devices,
+                                    const std::wstring &preference) {
+    const auto *selected = find_device(devices, preference);
+    return selected ? std::optional{*selected} : std::nullopt;
 }
 } // namespace loadbar

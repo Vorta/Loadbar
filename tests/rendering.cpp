@@ -562,6 +562,32 @@ void drive_visibility_render_tests(IWICImagingFactory *wic, ID2D1Factory *factor
                                          false, 1, false, false, {}));
                 require(actual == pixels(bitmap.Get(), width, height),
                         "Hidden disk readings cannot affect visible rendering");
+                if (mask == 1) {
+                    const auto revision = reused.layout_revision();
+                    std::swap(changed.disks[0], changed.disks[1]);
+                    changed.disks[0].label = L"Visible drive (renamed)";
+                    const auto edge = horizontal ? Edge::top : Edge::right;
+                    checked(reused.render_to(target.Get(), changed, settings, edge, false, 1, false,
+                                             false, {}));
+                    require(reused.layout_revision() == revision &&
+                                actual == pixels(bitmap.Get(), width, height),
+                            "Moving hidden disk rows preserves visible geometry and pixels");
+                    auto current =
+                        make_snapshot_layout(static_cast<float>(width), static_cast<float>(height),
+                                             edge, changed, 1, settings);
+                    snap_layout(current, 96);
+                    const auto visible =
+                        std::ranges::find(current.blocks, 3U, &Layout::Block::kind);
+                    if (visible == current.blocks.end()) {
+                        throw std::runtime_error("Expected one visible disk block");
+                    }
+                    require(reused
+                                .tooltip(visible->icon.x + visible->icon.width / 2,
+                                         visible->icon.y + visible->icon.height / 2, changed,
+                                         settings)
+                                .starts_with(changed.disks[0].label),
+                            "Reused geometry reads the remapped disk in tooltips");
+                }
             }
         }
     }
@@ -1345,17 +1371,18 @@ void temperature_ramp_render_tests(IWICImagingFactory *wic, ID2D1Factory *factor
     require(contrast == render(90.4, true),
             "High contrast ignores thermal effects when the number is unchanged");
 }
+struct HiddenBarWindow {
+    HWND value = CreateWindowExW(0, L"STATIC", L"Loadbar.RenderTest", WS_POPUP, 0, 0, 1400, 60,
+                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    ~HiddenBarWindow() {
+        if (value) {
+            DestroyWindow(value);
+        }
+    }
+};
 void temperature_invalidation_tests() {
     using namespace loadbar;
-    struct HiddenWindow {
-        HWND value = CreateWindowExW(0, L"STATIC", L"Loadbar.TemperatureTest", WS_POPUP, 0, 0, 1400,
-                                     60, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-        ~HiddenWindow() {
-            if (value) {
-                DestroyWindow(value);
-            }
-        }
-    } window;
+    HiddenBarWindow window;
     require(window.value != nullptr, "Hidden redraw test window created");
     Renderer renderer;
     auto before = fixture();
@@ -1402,6 +1429,97 @@ void temperature_invalidation_tests() {
     }
     require(renderer.invalidate_changes(window.value, before, before, graphics_only()),
             "Re-enabling retained temperatures requests a layout repaint");
+}
+void invisible_change_invalidation_tests() {
+    using namespace loadbar;
+    HiddenBarWindow window;
+    require(window.value != nullptr, "Hidden redraw test window created");
+    Renderer renderer;
+    auto before = fixture();
+    auto after = before;
+    after.ram_total_bytes *= 2;
+    after.ram_used_bytes.value *= 2;
+    after.gpu_memory_bytes.value *= 2;
+    auto settings = graphics_only();
+    checked(renderer.paint(window.value, before, settings, Edge::top, false, 1));
+    require(!renderer.invalidate_changes(window.value, before, after, settings),
+            "Capacity-only changes do not repaint a resting graphics-only bar");
+    require(renderer.invalidate_changes(window.value, before, after, settings, true),
+            "Capacity-only changes still refresh active hover numbers");
+    settings.show_hover_info = false;
+    require(!renderer.invalidate_changes(window.value, before, after, settings, true),
+            "Disabling hover numbers avoids capacity-only paint under the pointer");
+    settings.always_show_readout = true;
+    checked(renderer.paint(window.value, before, settings, Edge::top, false, 1));
+    require(renderer.invalidate_changes(window.value, before, after, settings),
+            "Capacity-only changes still refresh always-visible numbers");
+
+    settings = graphics_only();
+    settings.gpu_visible = false;
+    before.disks.back().active.timestamp = Clock::now();
+    hide_disk(settings.hidden_disks, L"disk0");
+    hide_disk(settings.hidden_disks, L"disk2");
+    checked(renderer.paint(window.value, before, settings, Edge::top, false, 1));
+    const auto revision = renderer.layout_revision();
+    after = before;
+    after.gauges[std::to_underlying(Gauge::gpu_memory)] = {};
+    after.gpu_memory_bytes = {};
+    after.gpu_memory_capacity = 0;
+    after.gpu_temperature.metric = {95, Status::valid, Unit::celsius, Clock::now()};
+    after.disks.pop_back();
+    after.disks.insert(after.disks.begin(), before.disks.back());
+    after.disks.push_back({L"disk2", L"Another hidden disk"});
+    after.disks.front().label = L"Renamed visible disk";
+    require(!renderer.invalidate_changes(window.value, before, after, settings),
+            "Hidden GPU/disk observations and tooltip-only metadata never request a repaint");
+    require(renderer.tooltip_layout_current(), "Hidden disk movement keeps hit testing current");
+    checked(renderer.paint(window.value, after, settings, Edge::top, false, 1));
+    require(renderer.layout_revision() == revision,
+            "Hidden disk index changes preserve geometry during unrelated paints");
+    auto latest = after;
+    latest.disks.front().active.value /= 2;
+    require(renderer.invalidate_changes(window.value, after, latest, settings),
+            "The remapped visible disk still invalidates for a real metric change");
+    latest.disks.clear();
+    require(renderer.invalidate_changes(window.value, after, latest, settings),
+            "The placeholder replaces the visible disk after complete removal");
+}
+void tooltip_topology_tests() {
+    using namespace loadbar;
+    HiddenBarWindow window;
+    require(window.value != nullptr, "Hidden tooltip layout test window created");
+    Renderer renderer;
+    const auto settings = graphics_only();
+    auto before = fixture();
+    auto after = before;
+    std::ranges::reverse(after.disks);
+    std::ranges::reverse(after.processors);
+    const auto point = [&](const Snapshot &snapshot, unsigned kind) {
+        const auto scale = static_cast<float>(GetDpiForWindow(window.value)) / 96;
+        const auto layout =
+            make_snapshot_layout(1400 / scale, 60 / scale, Edge::top, snapshot, 1, settings);
+        const auto block = std::ranges::find(layout.blocks, kind, &Layout::Block::kind);
+        require(block != layout.blocks.end(), "Tooltip topology fixture fits");
+        return std::pair{block->icon.x + block->icon.width / 2,
+                         block->icon.y + block->icon.height / 2};
+    };
+    checked(renderer.paint(window.value, before, settings, Edge::top, false, 1));
+    const auto revision = renderer.layout_revision();
+    const auto [x, y] = point(before, 3);
+    require(renderer.tooltip_target(x, y) != 0 &&
+                renderer.tooltip(x, y, before, settings).starts_with(before.disks.front().label),
+            "Hit testing resolves the first displayed disk before a topology update");
+    require(renderer.invalidate_changes(window.value, before, after, settings) &&
+                !renderer.tooltip_layout_current() && renderer.layout_revision() != revision &&
+                renderer.tooltip_target(x, y) == 0 &&
+                renderer.tooltip(x, y, after, settings).empty(),
+            "Hit testing stays unavailable while snapshot and layout use different topology");
+    checked(renderer.paint(window.value, after, settings, Edge::top, false, 1));
+    const auto [new_x, new_y] = point(after, 3);
+    require(
+        renderer.tooltip_layout_current() && renderer.tooltip_target(new_x, new_y) != 0 &&
+            renderer.tooltip(new_x, new_y, after, settings).starts_with(after.disks.front().label),
+        "Hit testing resumes against the correct disk after the new layout is drawn");
 }
 void temperature_visibility_cache_tests(IWICImagingFactory *wic, ID2D1Factory *factory) {
     using namespace loadbar;
@@ -1578,9 +1696,10 @@ void readout_render_tests(IWICImagingFactory *wic, ID2D1Factory *factory,
                     properties.dpiY = dpi;
                     checked(
                         factory->CreateWicBitmapRenderTarget(bitmap.Get(), properties, &target));
-                    unsigned layouts{};
+                    unsigned layouts{}, formatted{};
                     Renderer renderer([&](Renderer::ResourceKind kind, unsigned) {
                         layouts += kind == Renderer::ResourceKind::text;
+                        formatted += kind == Renderer::ResourceKind::readout;
                         return S_OK;
                     });
                     const auto render = [&](const Snapshot &data, const Settings &preferences,
@@ -1607,11 +1726,13 @@ void readout_render_tests(IWICImagingFactory *wic, ID2D1Factory *factory,
                                 "Readout retry restores clip, transform and complete text");
                     }
                     const auto built = layouts;
+                    const auto initially_formatted = formatted;
                     require(built > 6, "Always-on readouts create text without hover");
                     const auto revision = renderer.layout_revision();
                     require(render(snapshot, settings, true) == resting && layouts == built &&
+                                formatted == initially_formatted &&
                                 renderer.layout_revision() == revision,
-                            "Always-on hover reuses layouts and changes no pixels");
+                            "Always-on hover reuses formatting and layouts and changes no pixels");
                     settings.show_hover_info = false;
                     require(render(snapshot, settings, false) == resting,
                             "Always-on readouts are independent of saved hover preference");
@@ -1620,8 +1741,8 @@ void readout_render_tests(IWICImagingFactory *wic, ID2D1Factory *factory,
                     require(render(changed, settings, false) != resting &&
                                 renderer.layout_revision() == revision,
                             "Capacity-only changes refresh readouts without reflow");
-                    require(layouts == built + 1,
-                            "One changed readout reuses all unrelated text layouts");
+                    require(layouts == built + 1 && formatted == initially_formatted + 1,
+                            "One changed readout reuses all unrelated formatting and layouts");
                     render(snapshot, settings, false);
                     if (dpi == 96 && !contrast) {
                         save(wic, bitmap.Get(),
@@ -1686,6 +1807,8 @@ int wmain(int argc, wchar_t **argv) {
         temperature_ramp_render_tests(wic.Get(), factory.Get(), directory);
         temperature_reference_previews(wic.Get(), factory.Get(), directory);
         temperature_invalidation_tests();
+        invisible_change_invalidation_tests();
+        tooltip_topology_tests();
         temperature_visibility_cache_tests(wic.Get(), factory.Get());
         vertical_edge_render_tests(wic.Get(), factory.Get(), directory);
         preference_render_tests(wic.Get(), factory.Get(), directory);

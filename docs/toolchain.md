@@ -1,40 +1,42 @@
 # Toolchain
 
-Selected and tested on 2026-10-07/08; no software installation was performed.
+The v1.4.0 toolchain was selected and tested on 2026-12-09 from the installed tools.
 
 | Component | Tested selection |
 | --- | --- |
-| IDE | Visual Studio Community 2026 18.10.3, stable channel |
-| MSVC tools | 14.51.36231, Hostx64/x64 |
-| Compiler reported by `cl /Bv` | 19.51.36260.0 for x64 |
+| IDE | Visual Studio Community 2026, installation version 18.13.12503.80 |
+| MSVC tools | 14.52.37025, Hostx64/x64 |
+| Compiler reported by `cl /Bv` | 19.52.37032.0 for x64 |
 | Windows SDK | 10.0.28000.0; rc/mt product version 10.0.28000.2957 |
-| CMake / generator / builder | 4.4.4 / Ninja / 1.13.2 |
-| Actual C++ flag | `-std:c++23preview` (equivalent to MSVC's slash spelling) |
-| clang-format / clang-tidy | 23.1.3 |
-| Build/test host | Windows 11 Pro 26H2, build 26300.9550 |
+| CMake / generator / builder | Visual Studio bundled 4.3.1-msvc1 / Ninja / 1.13.2 |
+| Actual C++ flag | `-std:c++23` (equivalent to MSVC's slash spelling) |
+| clang-format / clang-tidy | LLVM 23.1.7 |
+| Build/test host | Windows 11 Pro 26H2, build 26300.10248 |
 
-The other detected SDK was not tested. The optional Visual Studio 18 2026 MSBuild generator
-was detected but not validated; presets use Ninja. The intended minimum Windows 11 x64 build
-is 22000, which remains untested. Compilation, native tests and provider smoke checks ran on
-26300.9550; live AppBar behavior has not been qualified on either build.
+The presets use Ninja. The Visual Studio MSBuild generator and other detected SDKs remain
+unvalidated. The intended minimum Windows 11 x64 build is 22000. Native tests and a
+read-only display lookup ran on 26300.10248. Interactive sign-in and AppBar tests are pending.
 
 ## Selection and language mode
 
-`scripts/enter-dev-shell.ps1` uses vswhere to locate stable VS and imports
-`VsDevCmd.bat -arch=x64 -host_arch=x64 -winsdk=10.0.28000.0 -vcvars_ver=14.51.36231`.
-Configure checks the compiler, SDK and CMake pins. Changes require an explicit pin update
-and rebuild; ordinary builds never upgrade tools.
+`scripts/enter-dev-shell.ps1` uses vswhere to locate the installed toolset, imports
+`VsDevCmd.bat -arch=x64 -host_arch=x64 -winsdk=10.0.28000.0 -vcvars_ver=14.52.37025`,
+and puts Visual Studio's bundled CMake and Ninja first on PATH. Configure checks these pins.
+Run `cmake --fresh --preset <preset>` once when moving an existing build directory from an
+older compiler. Ordinary builds use the installed pins.
 
-The compiler rejected `/std:c++23`. Its named preview mode compiled/linked the configure
-probe for `std::expected`, `std::format`, `std::jthread`, stop tokens and interruptible waits.
-This verifies required features, not full C++23 conformance. CMake 4.4.4 otherwise maps
-standard 23 to `latest`; the version-gated `cmake/msvc_standard.cmake` override selects
-the named mode before probing. Generated commands contain one preview flag.
+The pinned MSVC version accepts final C++23. The compile-and-link probe checks the language
+macro and library features used by Loadbar, including monadic `std::expected`, `std::to_underlying`,
+`std::format`, `std::views::enumerate`, `std::ranges::contains`, string membership,
+`resize_and_overwrite`, and the interruptible `std::jthread` wait.
+[MSVC 14.52 release guidance](https://devblogs.microsoft.com/cppblog/msvc-build-tools-version-14-52-now-generally-available/).
 
-The preview mode has an ABI-stability caveat: rebuild every object/static library with the
-same toolchain and language mode. See Microsoft's
-[language modes](https://learn.microsoft.com/en-us/cpp/build/reference/std-specify-language-standard-version?view=msvc-170)
-and CMake's [standard property](https://cmake.org/cmake/help/latest/prop_tgt/CXX_STANDARD.html).
+The pinned CMake maps standard 23 to `latest`. The version-specific
+`cmake/msvc_standard.cmake` override selects the single final flag before probing.
+Older tags used named preview mode. Rebuild all objects and static libraries with the
+preset's compiler and language mode.
+[Microsoft language modes](https://learn.microsoft.com/en-us/cpp/build/reference/std-specify-language-standard-version?view=msvc-170),
+[CMake standard property](https://cmake.org/cmake/help/latest/prop_tgt/CXX_STANDARD.html).
 
 ## Build and analysis
 
@@ -42,15 +44,22 @@ Static CRT selection precedes target creation: Debug uses /MTd, other presets /M
 uses /O2, separate PDBs, non-incremental linking and the required security mitigations.
 LTO remains disabled pending compatibility/performance validation.
 
-ASan uses RelWithDebInfo with /fsanitize=address and /Zi across project objects. It avoids
-Debug /RTC1, incremental linking and /ZI. Its development runtime DLL is not a release dependency.
+ASan uses RelWithDebInfo with `/fsanitize=address` and `/Zi` across project objects. It avoids
+Debug `/RTC1`, incremental linking and `/ZI`. The configure probe links an executable in
+RelWithDebInfo and retries on a later configure after a failure. The matching Visual Studio
+C++ AddressSanitizer runtime and STL annotation libraries are missing from the tested 14.52
+installation. The sanitizer configuration remains pending.
+[MSVC AddressSanitizer requirements](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-building?view=msvc-170).
 
-PowerShell 7 runs the helpers; LLVM is required only for formatting/analysis. Format-check
-does not modify sources. Tidy derives a database under the build directory, removing only
-/Zc:preprocessor because Clang already uses its conforming preprocessor. MSVC analysis uses
-/analyze with /WX and excludes SDK-header analysis; project diagnostics remain enabled.
-The optional, module-free README fixture disables module scanning so tidy works before
-that opt-in target is built.
+PowerShell 7 runs the helpers. LLVM is required for formatting and clang-tidy. Format-check
+checks the source list in one invocation without modifying files. The application executable
+and Settings tests share the same compiled AppBar and Settings implementation. Tidy derives
+a database under the build directory, where it omits
+`/Zc:preprocessor` and forwards the same standard as `/clang:-std=c++23`. MSVC analysis
+uses `/analyze` with `/WX` and excludes SDK-header analysis.
+The targets disable module scanning, so the generated compile database works with tidy
+immediately after configure. The standard build presets explicitly set the diagnostic
+options. The ASan preset enables instrumentation, and the analysis target uses a separate build.
 
 ## Resource dependencies
 

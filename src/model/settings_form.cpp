@@ -5,8 +5,7 @@
 #include <cwchar>
 
 namespace loadbar {
-namespace {
-std::optional<double> number(const std::wstring &text) {
+std::optional<double> parse_setting_number(const std::wstring &text) {
     wchar_t *end{};
     const auto value = wcstod(text.c_str(), &end);
     if (end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(value)) {
@@ -14,19 +13,18 @@ std::optional<double> number(const std::wstring &text) {
     }
     return value;
 }
-} // namespace
 std::optional<Settings> settings_from_draft(const SettingsDraft &draft) {
-    const auto thickness = number(draft.thickness);
-    const auto interval = number(draft.interval);
+    const auto thickness = parse_setting_number(draft.thickness);
+    const auto interval = parse_setting_number(draft.interval);
     if (!draft.selections_valid || !thickness || !interval || *interval < 250 || *interval > 5000 ||
         std::floor(*interval) != *interval || draft.edge < 0 || draft.edge > 4 ||
         draft.alignment < 0 || draft.alignment > 2) {
         return std::nullopt;
     }
     Settings result;
-    result.monitor_id = draft.device_ids[0];
-    result.gpu_id = draft.device_ids[1];
-    result.network_id = draft.device_ids[2];
+    result.monitor = draft.monitor;
+    result.gpu_id = draft.device_ids[0];
+    result.network_id = draft.device_ids[1];
     result.gpu_visible = draft.gpu_visible;
     result.network_visible = draft.network_visible;
     result.hidden_disks = draft.hidden_disks;
@@ -43,7 +41,10 @@ std::optional<Settings> settings_from_draft(const SettingsDraft &draft) {
     return valid_settings(result) ? std::optional{std::move(result)} : std::nullopt;
 }
 bool settings_dirty(const SettingsDraft &draft, const Settings &applied) {
-    const auto desired = settings_from_draft(draft);
+    auto desired = settings_from_draft(draft);
+    if (desired && desired->thickness == applied.thickness) {
+        desired->legacy_percent = applied.legacy_percent;
+    }
     return !desired || *desired != applied;
 }
 SettingsLayout settings_layout(int width, int height, float scale, bool retry, int scroll,

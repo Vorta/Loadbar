@@ -83,6 +83,14 @@ void readout_tests() {
     auto gpu = component_readout(2, 0, s, settings, {});
     require(gpu.secondary[0].text.empty() && gpu.secondary[1].text == L"▶14%",
             "Missing memory omits only the memory segment");
+    auto &gpu_3d = s.gauges[static_cast<std::size_t>(Gauge::gpu_3d)];
+    gpu_3d = {0, Status::valid, Unit::percent};
+    const auto zero = component_readout_values(2, 0, s, settings, {});
+    gpu_3d.value = -0.0;
+    const auto negative_zero = component_readout_values(2, 0, s, settings, {});
+    require(zero == negative_zero && component_readout(2, negative_zero).primary.text == L"0%" &&
+                compact_value(gpu_3d) == L"0%" && metric_text(gpu_3d) == L"0.0%",
+            "Signed zero produces the same readout, hover and details text as zero");
     s.disks.resize(2);
     s.disks[0].id = L"first";
     s.disks[1].id = L"second";

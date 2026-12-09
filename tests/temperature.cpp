@@ -91,7 +91,8 @@ void asus_tests() {
         return TRUE;
     };
     {
-        AsusTemperature cpu(io);
+        std::optional<Clock::time_point> cadence;
+        AsusTemperature cpu(cadence, io);
         check(cpu.sample(start, 250).metric.value == 96, "ASUS production request parsing");
         static_cast<void>(cpu.sample(start + std::chrono::milliseconds(250), 250));
         check(queries == 1 && opens == 1, "ASUS handle cached and cadence capped");
@@ -118,7 +119,8 @@ void asus_tests() {
     }
     check(drains == 1, "ASUS pending buffers survive shutdown drain");
     {
-        AsusTemperature cpu(io);
+        std::optional<Clock::time_point> cadence;
+        AsusTemperature cpu(cadence, io);
         cpu.set_enabled(false);
         auto before_opens = opens;
         auto before_queries = queries;
@@ -149,7 +151,8 @@ void asus_tests() {
         check(queries == before_queries, "Paused ASUS never restarts after draining");
     }
     missing = true;
-    AsusTemperature absent(io);
+    std::optional<Clock::time_point> cadence;
+    AsusTemperature absent(cadence, io);
     const auto previous_opens = opens;
     const auto &unavailable = absent.sample(start, 1000).metric;
     check(unavailable.status == Status::unavailable,
@@ -264,13 +267,20 @@ void provider_tests() {
     snapshot.disks = {{L"disk-a", L"A"}, {L"disk-b", L"B"}};
     const auto start = Clock::now();
     const auto at = [&](int seconds) { return start + std::chrono::seconds(seconds); };
-    TemperatureProviders provider(io);
+    TemperatureCadence cadence;
+    TemperatureProviders provider(cadence, io);
     settings.show_temperatures = false;
     provider.configure(catalog, gpu, settings, true, false);
     provider.sample(snapshot, start);
     check(queries == 0 && gpu_queries == 0 && opens == 0 && cpu_opens == 0 && power_checks == 0 &&
               provider.disk_request_count() == 0,
           "Disabled cold start allocates no drive requests and makes no sensor calls");
+    check(snapshot.cpu_temperature.metric.detail.empty() &&
+              snapshot.gpu_temperature.metric.detail.empty() &&
+              snapshot.ram_temperature.metric.detail.empty() &&
+              snapshot.disks[0].temperature.metric.detail.empty() &&
+              snapshot.disks[1].temperature.metric.detail.empty(),
+          "Disabled temperatures leave diagnostic text to the UI");
     settings.show_temperatures = true;
     provider.configure(catalog, gpu, settings, true, false);
     provider.sample(snapshot, start);
@@ -289,10 +299,11 @@ void provider_tests() {
     provider.configure(catalog, gpu, settings, false, false, true);
     check(provider.disk_request_count() == 1,
           "Idle hidden drive releases its request buffer immediately");
-    provider.sample(snapshot, at(2));
+    provider.sample(snapshot, at(2), settings.hidden_disks);
     check(queries == 3 && gpu_queries == 2 &&
-              snapshot.disks[1].temperature.metric.status != Status::valid,
-          "Hidden families are not collected");
+              snapshot.disks[1].temperature.metric.status == Status::unavailable &&
+              snapshot.disks[1].temperature.metric.detail.empty(),
+          "Hidden families skip collection and per-sample diagnostics");
     provider.configure(catalog, gpu, settings, false, true);
     provider.sample(snapshot, at(3));
     check(queries == 3, "Failed disk rediscovery pauses temperature bindings");
@@ -357,14 +368,17 @@ void provider_tests() {
     }
     check(before_disabled == std::array{queries, gpu_queries, opens, cpu_opens, power_checks},
           "Disabled temperature providers issue no retries, opens, power checks or reads");
-    const auto &retained = snapshot.disks[0].temperature.metric.retained;
-    check(snapshot.disks[0].temperature.metric.status == Status::unavailable && retained &&
-              retained->timestamp == at(75),
-          "Paused temperature retains its original observation age");
+    const auto &paused = snapshot.disks[0].temperature.metric;
+    check(paused.status == Status::unavailable && !paused.retained && paused.detail.empty(),
+          "Paused temperature does not fetch or format a retained observation");
     settings.show_temperatures = true;
     asynchronous = true;
     provider.configure(catalog, gpu, settings, false, false);
     provider.sample(snapshot, at(100));
+    continuity.observe(snapshot, settings);
+    const auto &retained = snapshot.disks[0].temperature.metric.retained;
+    check(retained && retained->timestamp == at(75),
+          "Re-enabled temperature retains its original observation age while awaiting a read");
     const auto pending_queries = queries;
     const auto pending_handle = last_handle;
     cancel_delayed = true;
@@ -386,11 +400,15 @@ void provider_tests() {
     check(queries == pending_queries + 1,
           "Re-enabled drive resumes promptly without waiting for rediscovery");
     cancel_delayed = true;
-    settings.show_temperatures = false;
-    provider.configure(catalog, gpu, settings, false, false);
-    check(provider.disk_request_count() == 1, "Pending drive request remains owned");
-    cancel_delayed = false;
+    const auto before_suspend = cancellations;
+    provider.suspend();
+    check(provider.disk_request_count() == 1 && cancellations == before_suspend + 1,
+          "Suspending immediately cancels and retains the in-flight drive buffer");
     provider.sample(snapshot, at(105));
+    check(queries == pending_queries + 1 && provider.disk_request_count() == 1,
+          "A delayed cancellation cannot start another drive request while suspended");
+    cancel_delayed = false;
+    provider.sample(snapshot, at(106));
     check(provider.disk_request_count() == 0,
           "Disabled request is freed on completion without waiting for rediscovery");
 }
@@ -419,7 +437,8 @@ void fallback_tests() {
         ++vendor_reads;
         return reading(now, vendor_valid, L"Vendor GPU core");
     };
-    TemperatureProviders provider(io);
+    TemperatureCadence cadence;
+    TemperatureProviders provider(cadence, io);
     Device gpu;
     gpu.id = L"gpu-a";
     Settings settings;
@@ -465,7 +484,10 @@ void fallback_tests() {
     provider.configure({}, gpu, settings, true, false);
     provider.sample(snapshot, at(8));
     provider.sample(snapshot, at(9));
-    check(windows_reads == 5 && vendor_reads == 4, "Configured slower cadence respected");
+    check(windows_reads == 4 && vendor_reads == 4,
+          "Configured slower cadence also applies to the last attempt before reset");
+    provider.sample(snapshot, at(12));
+    check(windows_reads == 5 && vendor_reads == 4, "Slower cadence resumes at its deadline");
     settings.show_temperatures = false;
     provider.configure({}, gpu, settings, false, false);
     provider.sample(snapshot, at(30));
@@ -477,12 +499,185 @@ void fallback_tests() {
     check(windows_reads == 6 && vendor_reads == 4,
           "Global re-enable restarts GPU temperature selection with Windows first");
 }
+void reconfigured_cadence() {
+    using namespace loadbar;
+    using namespace std::chrono_literals;
+    const auto start = Clock::time_point{};
+    std::array<unsigned, 4> calls{}; // CPU, selected GPU, disk opens and disk requests.
+    TemperatureIo io;
+    io.cpu.open = [&] {
+        ++calls[0];
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    };
+    io.read_gpu = [&](const Device &, Clock::time_point now) {
+        ++calls[1];
+        return choose_temperature(std::array{TemperatureSensor{0, 48}}, false, now);
+    };
+    io.open_disk = [&](const Device &) {
+        ++calls[2];
+        return CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    };
+    io.power_state = [](HANDLE, BOOL *awake) -> BOOL {
+        *awake = TRUE;
+        return TRUE;
+    };
+    io.query_disk = [&](HANDLE, void *, DWORD, DWORD *, OVERLAPPED *) -> BOOL {
+        ++calls[3];
+        SetLastError(ERROR_GEN_FAILURE);
+        return FALSE;
+    };
+    Catalog catalog;
+    catalog.disks = {{.kind = DeviceKind::disk, .id = L"drive", .device_path = L"fake path"}};
+    Device gpu{.kind = DeviceKind::gpu, .id = L"gpu"};
+    Settings settings;
+    Snapshot snapshot;
+    snapshot.disks = {{L"drive", L"Drive"}};
+    TemperatureCadence cadence;
+    auto provider = std::make_unique<TemperatureProviders>(cadence, io);
+    provider->configure(catalog, gpu, settings, true, false);
+    provider->sample(snapshot, start);
+    check(calls == std::array<unsigned, 4>{1, 1, 1, 1}, "First thermal attempt may start at zero");
+
+    settings.interval_ms = 250;
+    provider->configure(catalog, gpu, settings, true, false);
+    provider->sample(snapshot, start + 250ms);
+    settings.show_temperatures = false;
+    provider->configure(catalog, gpu, settings, false, false);
+    settings.show_temperatures = true;
+    settings.gpu_visible = false;
+    settings.hidden_disks = {L"drive"};
+    provider->configure(catalog, gpu, settings, false, false);
+    settings.gpu_visible = true;
+    settings.hidden_disks.clear();
+    gpu.runtime_id = 42; // Rediscovery may change the runtime binding of the same stable ID.
+    provider->configure(catalog, gpu, settings, false, false);
+    provider->sample(snapshot, start + 500ms);
+
+    provider->suspend();
+    provider->configure(catalog, std::nullopt, settings, true, true);
+    provider->configure(catalog, gpu, settings, true, false);
+    provider->sample(snapshot, start + 999ms);
+    check(calls == std::array<unsigned, 4>{1, 1, 1, 1},
+          "Cadence, visibility, rebinding and suspend do not bypass the one-second floor");
+    provider->sample(snapshot, start + 1s);
+    check(calls == std::array<unsigned, 4>{2, 2, 2, 2},
+          "All three sources resume at their existing cadence deadline");
+
+    settings.interval_ms = 2000;
+    provider->configure(catalog, gpu, settings, true, false);
+    provider->sample(snapshot, start + 2999ms);
+    check(calls == std::array<unsigned, 4>{2, 2, 2, 2},
+          "Increasing interval defers the first attempt after reset");
+    provider->sample(snapshot, start + 3s);
+    check(calls == std::array<unsigned, 4>{3, 3, 3, 3},
+          "All sources honor the slower configured cadence");
+
+    // Both terminal and manual Retry join and replace provider state. Only the time of
+    // each last attempt is retained at this boundary, just as in an Application instance.
+    provider.reset();
+    provider = std::make_unique<TemperatureProviders>(cadence, io);
+    provider->configure(catalog, gpu, settings, true, false);
+    provider->sample(snapshot, start + 4s);
+    check(calls == std::array<unsigned, 4>{3, 3, 3, 3},
+          "Replacing all providers cannot bypass the running process's cadence");
+    provider->sample(snapshot, start + 5s);
+    check(calls == std::array<unsigned, 4>{4, 4, 4, 4},
+          "Fresh providers read once the process-owned deadline expires");
+}
+void delayed_thermal_attempts() {
+    using namespace loadbar;
+    using namespace std::chrono_literals;
+    auto now = Clock::time_point{};
+    std::array<unsigned, 3> calls{};
+    TemperatureIo io;
+    io.now = [&] { return now; };
+    io.cpu.open = [&] {
+        now += 300ms;
+        return CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    };
+    // The test double preserves the native DeviceIoControl argument order.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+    io.cpu.query = [&](HANDLE, DWORD, void *, DWORD, void *buffer, DWORD size, DWORD *bytes,
+                       OVERLAPPED *) -> BOOL {
+        const std::uint32_t encoded = 0x1003c;
+        check(size >= sizeof(encoded), "CPU query's buffer fits the test reading");
+        std::memcpy(buffer, &encoded, sizeof(encoded));
+        *bytes = sizeof(encoded);
+        ++calls[0];
+        return TRUE;
+    };
+    io.read_gpu = [&](const Device &, Clock::time_point observed) {
+        if (++calls[1] == 1) {
+            now += 500ms;
+        }
+        return choose_temperature(std::array{TemperatureSensor{0, 48}}, false, observed);
+    };
+    io.open_disk = [&](const Device &) { return CreateEventW(nullptr, TRUE, FALSE, nullptr); };
+    io.power_state = [&](HANDLE, BOOL *awake) -> BOOL {
+        if (calls[2] == 0) {
+            now += 150ms;
+        }
+        *awake = TRUE;
+        return TRUE;
+    };
+    io.query_disk = [&](HANDLE, void *buffer, DWORD size, DWORD *bytes, OVERLAPPED *) -> BOOL {
+        STORAGE_TEMPERATURE_DATA_DESCRIPTOR descriptor{};
+        descriptor.Size = descriptor.Version = sizeof(descriptor);
+        descriptor.InfoCount = 1;
+        descriptor.TemperatureInfo[0].Temperature = 49;
+        check(size >= sizeof(descriptor), "Drive query's buffer fits the test reading");
+        std::memcpy(buffer, &descriptor, sizeof(descriptor));
+        *bytes = sizeof(descriptor);
+        ++calls[2];
+        return TRUE;
+    };
+    Catalog catalog;
+    catalog.disks = {{.kind = DeviceKind::disk, .id = L"drive", .device_path = L"fake path"}};
+    Device gpu{.kind = DeviceKind::gpu, .id = L"gpu"};
+    Settings settings;
+    settings.interval_ms = 250;
+    Snapshot snapshot;
+    snapshot.disks = {{L"drive", L"Drive"}};
+    TemperatureCadence cadence;
+    {
+        TemperatureProviders provider(cadence, io);
+        provider.configure(catalog, gpu, settings, true, false);
+        provider.sample(snapshot);
+        check(calls == std::array<unsigned, 3>{1, 1, 1} &&
+                  snapshot.cpu_temperature.metric.timestamp == Clock::time_point{} + 300ms &&
+                  snapshot.gpu_temperature.metric.timestamp == Clock::time_point{} + 300ms &&
+                  snapshot.disks[0].temperature.metric.timestamp == Clock::time_point{} + 950ms,
+              "Provider observations follow CPU open, earlier GPU work and disk preflight");
+    }
+    // Fresh handles and deadlines have no provider-local retry state to conceal an early read.
+    TemperatureProviders replacement(cadence, io);
+    replacement.configure(catalog, gpu, settings, true, false);
+    now = Clock::time_point{} + 1299ms;
+    replacement.sample(snapshot);
+    check(calls == std::array<unsigned, 3>{1, 1, 1},
+          "Slow preflight cannot make the replacement CPU read early");
+    now = Clock::time_point{} + 1300ms;
+    replacement.sample(snapshot);
+    check(calls == std::array<unsigned, 3>{2, 1, 1},
+          "Quick hardware checks cannot shorten the preceding GPU or storage cadence");
+    now = Clock::time_point{} + 1800ms;
+    replacement.sample(snapshot);
+    check(calls == std::array<unsigned, 3>{2, 2, 1},
+          "GPU poll cadence starts after the preceding full poll");
+    now = Clock::time_point{} + 1950ms;
+    replacement.sample(snapshot);
+    check(calls == std::array<unsigned, 3>{2, 2, 2},
+          "Drive cadence starts after its own preflight, independent of other providers");
+}
 } // namespace
 void temperature_tests() {
     vendor_temperature_tests();
     asus_tests();
     provider_tests();
     fallback_tests();
+    reconfigured_cadence();
+    delayed_thermal_attempts();
     using namespace loadbar;
     const auto now = Clock::now();
     const std::array sensors{TemperatureSensor{1, 74}, TemperatureSensor{0, 49},

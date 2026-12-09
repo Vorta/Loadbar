@@ -21,13 +21,21 @@ struct Discovery {
     Catalog catalog;
     std::optional<Error> disk_error;
     std::optional<Error> cpu_error;
+    std::optional<Error> gpu_error;
+    std::optional<Error> network_error;
+    std::optional<Error> route_error;
 };
 // Application-owned, accessed only by the current joinable worker; survives worker Retry.
 // Successful empty discovery clears it. Failed/incomplete discovery never replaces it.
-struct DiskInventory {
-    std::vector<Device> devices;
+struct DeviceInventory {
+    std::vector<Device> disks;
+    std::vector<Device> gpus;
+    std::vector<Device> networks;
 };
 [[nodiscard]] Discovery discover_devices();
+// The view is borrowed from devices and used only while that catalog is live.
+[[nodiscard]] const Device *find_device(std::span<const Device> devices,
+                                        std::wstring_view preference) noexcept;
 [[nodiscard]] std::optional<Device> select_device(const std::vector<Device> &devices,
                                                   const std::wstring &preference);
 } // namespace loadbar

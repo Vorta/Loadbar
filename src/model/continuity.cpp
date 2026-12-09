@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <format>
+#include <utility>
 
 namespace loadbar {
 namespace {
@@ -157,54 +158,70 @@ void DisplayContinuity::observe(Snapshot &snapshot, const Settings &settings) {
     };
     // Failed discovery/queries may propose another memory scope. Keep the last selected
     // observation's scope, bytes and capacity together until a fresh source is usable.
-    if (!coherent_memory(snapshot.gauges[3], snapshot.gpu_memory_bytes,
-                         snapshot.gpu_memory_capacity)) {
-        if (snapshot.gauges[3].status == Status::valid ||
-            snapshot.gpu_memory_bytes.status == Status::valid) {
-            snapshot.gauges[3].status = snapshot.gpu_memory_bytes.status = Status::error;
-            snapshot.gauges[3].detail += L"; inconsistent memory observation";
+    if (settings.gpu_visible) {
+        auto &gpu_memory = snapshot.gauges[std::to_underlying(Gauge::gpu_memory)];
+        if (!coherent_memory(gpu_memory, snapshot.gpu_memory_bytes, snapshot.gpu_memory_capacity)) {
+            if (gpu_memory.status == Status::valid ||
+                snapshot.gpu_memory_bytes.status == Status::valid) {
+                gpu_memory.status = snapshot.gpu_memory_bytes.status = Status::error;
+                gpu_memory.detail += L"; inconsistent memory observation";
+            }
+            const auto known = known_gpus_.find(snapshot.gpu_id);
+            if (known != known_gpus_.end() &&
+                memories_.contains(std::pair{std::wstring_view(snapshot.gpu_id),
+                                             std::wstring_view(known->second.scope)})) {
+                snapshot.gpu_memory_label = known->second.scope;
+            }
         }
-        const auto known = known_gpus_.find(snapshot.gpu_id);
-        if (known != known_gpus_.end() &&
-            memories_.contains(std::pair{std::wstring_view(snapshot.gpu_id),
-                                         std::wstring_view(known->second.scope)})) {
-            snapshot.gpu_memory_label = known->second.scope;
-        }
+        selection(gpu_, known_gpus_, settings.gpu_id, snapshot.gpu_id, snapshot.gpu_label,
+                  &snapshot.gpu_memory_label);
+        gpu_memory.identity = snapshot.gpu_id;
+        snapshot.gpu_memory_bytes.identity = snapshot.gpu_id;
+        memory(gpu_memory, snapshot.gpu_memory_bytes, snapshot.gpu_memory_capacity,
+               snapshot.gpu_memory_label);
     }
-    selection(gpu_, known_gpus_, settings.gpu_id, snapshot.gpu_id, snapshot.gpu_label,
-              &snapshot.gpu_memory_label);
-    selection(network_, known_networks_, settings.network_id, snapshot.network_id,
-              snapshot.network_label, nullptr);
+    if (settings.network_visible) {
+        selection(network_, known_networks_, settings.network_id, snapshot.network_id,
+                  snapshot.network_label, nullptr);
+    }
     for (auto &cpu : snapshot.processors) {
         if (cpu.utilization.identity.empty()) {
             cpu.utilization.identity = std::format(L"processor:{},{}", cpu.id.group, cpu.id.number);
         }
         observe(cpu.utilization, Gauge::count);
     }
-    for (std::size_t i = 0; i < snapshot.gauges.size(); ++i) {
-        auto &metric = snapshot.gauges[i];
-        metric.identity = i == 0  ? L"physical-memory"
-                          : i < 4 ? snapshot.gpu_id
-                                  : snapshot.network_id;
-        if (i != 0 && i != static_cast<std::size_t>(Gauge::gpu_memory)) {
-            observe(metric, static_cast<Gauge>(i));
+    for (const auto kind : {Gauge::gpu_3d, Gauge::gpu_decode, Gauge::download, Gauge::upload}) {
+        if (gauge_visible(kind, settings)) {
+            auto &metric = snapshot.gauges[std::to_underlying(kind)];
+            const auto &identity = is_rate_gauge(kind) ? snapshot.network_id : snapshot.gpu_id;
+            if (metric.identity != identity) {
+                metric.identity = identity;
+            }
+            observe(metric, kind);
         }
     }
+    auto &ram = snapshot.gauges[std::to_underlying(Gauge::ram)];
+    ram.identity = L"physical-memory";
     snapshot.ram_used_bytes.identity = L"physical-memory";
-    snapshot.gpu_memory_bytes.identity = snapshot.gpu_id;
-    memory(snapshot.gauges[0], snapshot.ram_used_bytes, snapshot.ram_total_bytes,
-           L"physical-memory");
-    memory(snapshot.gauges[3], snapshot.gpu_memory_bytes, snapshot.gpu_memory_capacity,
-           snapshot.gpu_memory_label);
-    temperature(snapshot.cpu_temperature, L"cpu", 0);
-    temperature(snapshot.ram_temperature, L"physical-memory", 1);
-    temperature(snapshot.gpu_temperature, snapshot.gpu_id, 2);
+    memory(ram, snapshot.ram_used_bytes, snapshot.ram_total_bytes, L"physical-memory");
+    if (settings.show_temperatures) {
+        temperature(snapshot.cpu_temperature, L"cpu", 0);
+        temperature(snapshot.ram_temperature, L"physical-memory", 1);
+        if (settings.gpu_visible) {
+            temperature(snapshot.gpu_temperature, snapshot.gpu_id, 2);
+        }
+    }
     for (auto &disk : snapshot.disks) {
+        if (!disk_visible(disk.id, settings)) {
+            continue;
+        }
         disk.read.identity = disk.write.identity = disk.active.identity = disk.id;
         observe(disk.read, Gauge::disk_read);
         observe(disk.write, Gauge::disk_write);
         observe(disk.active, Gauge::disk_active);
-        temperature(disk.temperature, disk.id, 3);
+        if (settings.show_temperatures) {
+            temperature(disk.temperature, disk.id, 3);
+        }
     }
 }
 } // namespace loadbar

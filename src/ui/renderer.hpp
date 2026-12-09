@@ -10,8 +10,8 @@
 namespace loadbar {
 class Renderer {
   public:
-    enum class ResourceKind : std::uint8_t { icon, font, glow, text };
-    // Optional failure/retry seam: index for icons/fonts/text, pixel count for glow masks.
+    enum class ResourceKind : std::uint8_t { icon, font, glow, text, readout };
+    // Optional probe: resource index, glow mask pixel count, or readout component family.
     using ResourceProbe = std::function<HRESULT(ResourceKind, unsigned)>;
     // Optional read-only seam for offscreen theme tests; production uses GetSysColor.
     using SystemColorReader = std::function<COLORREF(int)>;
@@ -25,9 +25,14 @@ class Renderer {
                       Clock::time_point now);
     void discard() noexcept;
     void preferences_changed() noexcept;
+    [[nodiscard]] bool refresh_system_theme();
     // Returns whether a paint was requested, even when an invisible HWND discards its region.
     bool invalidate_changes(HWND window, const Snapshot &previous, const Snapshot &next,
-                            const Settings &settings) const;
+                            const Settings &settings, bool hover = false);
+    void invalidate_tooltip_layout() noexcept;
+    [[nodiscard]] bool tooltip_layout_current() const noexcept {
+        return !tooltip_layout_pending_;
+    }
     [[nodiscard]] std::wstring tooltip(float x, float y, const Snapshot &snapshot,
                                        const Settings &settings) const;
     [[nodiscard]] std::size_t tooltip_target(float x, float y) const noexcept;
@@ -49,23 +54,32 @@ class Renderer {
                  Clock::time_point now);
     void readout(std::size_t block, const Snapshot &snapshot, const Settings &settings,
                  Clock::time_point now);
-    IDWriteTextLayout *text_layout(const std::wstring &text, float width, float height,
-                                   unsigned font);
     struct TextCache {
         std::wstring text;
-        float width{}, height{};
-        unsigned font{};
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        float width{}, height{};
         float temperature_x{}, temperature_bottom_adjustment{};
         float advance{};
         float baseline{};
+        int temperature{};
+        unsigned font{};
+        DWRITE_TEXT_ALIGNMENT alignment{};
     };
-    IDWriteTextLayout *text_layout(TextCache &cache, const std::wstring &text, float width,
-                                   float height, unsigned font);
+    const TextCache &text_layout(const std::wstring &text, float width, float height, unsigned font,
+                                 DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING);
+    const TextCache &text_layout(TextCache &cache, const std::wstring &text, float width,
+                                 float height, unsigned font,
+                                 DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING);
     struct GlowCache {
         float width{}, height{}, radius{}, dpi{}, content_scale{}, extent_width{}, extent_height{};
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         std::size_t bytes{};
+    };
+    struct ReadoutCache {
+        std::optional<ReadoutValues> values;
+        std::array<TextCache, 3> layouts;
+        std::array<Color, 3> colors;
+        std::array<bool, 3> visible{};
     };
     struct Reading {
         double value{}, fraction{};
@@ -84,14 +98,15 @@ class Renderer {
     std::vector<TextCache> text_cache_;
     // Temperature slots follow component blocks, independently of optional hover text.
     std::vector<TextCache> temperature_cache_;
-    std::vector<std::array<TextCache, 3>> readout_cache_;
+    std::vector<ReadoutCache> readout_cache_;
     std::vector<GlowCache> glows_;
     std::vector<Reading> core_readings_;
     std::vector<std::array<Reading, 3>> block_readings_;
     std::size_t cursor_{};
     Layout layout_;
-    std::vector<std::pair<std::wstring, bool>> layout_disks_;
-    bool disk_layout_changed(const Snapshot &snapshot, const Settings &settings) const;
+    std::vector<std::wstring> layout_disks_;
+    bool layout_disk_placeholder_{};
+    bool sync_disk_indices(const Snapshot &snapshot, const Settings &settings);
     bool temperature_layout_changed(const Snapshot &snapshot, bool enabled) const;
     std::vector<std::tuple<unsigned, ProcessorId, bool, std::optional<unsigned>>> topology_;
     float layout_width_{}, layout_height_{}, layout_scale_{}, layout_dpi_{};
@@ -105,7 +120,9 @@ class Renderer {
     float temperature_size_{};
     bool high_contrast_{};
     std::optional<bool> system_high_contrast_;
+    std::array<Color, 4> system_palette_{};
+    bool tooltip_layout_pending_{true};
     std::uint64_t layout_revision_{};
-    Color background_{}, foreground_{}, inactive_{};
+    Color background_{}, foreground_{}, inactive_{}, highlight_{};
 };
 } // namespace loadbar

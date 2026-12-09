@@ -84,7 +84,7 @@ void run_placement_tests() {
         };
         for (const auto edge : {Edge::top, Edge::bottom, Edge::left, Edge::right}) {
             const bool along_x = horizontal(edge);
-            Monitor monitor{L"monitor",
+            Monitor monitor{{L"monitor", L""},
                             L"Test monitor",
                             {-px(640), -px(1200), along_x ? 0 : px(560), along_x ? 0 : -px(560)},
                             dpi,
@@ -160,7 +160,7 @@ void run_placement_tests() {
             AppBar bar(shell);
             Settings settings{.always_show_readout = false};
             settings.edge = Edge::top;
-            const Monitor monitor{L"m", L"m", {-600, -1200, 0, 0}, 96, true};
+            const Monitor monitor{{L"m", L""}, L"m", {-600, -1200, 0, 0}, 96, true};
             require(!place_readable_bar(bar, monitor, settings, processors, 1, 2),
                     "Rejected, invalid, impossible and nonprogressing Shell results fail");
             bar.remove();
@@ -176,7 +176,7 @@ void run_placement_tests() {
         AppBar settled(shell);
         Settings settings{.always_show_readout = false};
         settings.edge = Edge::top;
-        const Monitor monitor{L"m", L"m", {-640, -1200, 0, 0}, 96, true};
+        const Monitor monitor{{L"m", L""}, L"m", {-640, -1200, 0, 0}, 96, true};
         const auto short_edge = place_readable_bar(settled, monitor, settings, processors, 1, 2);
         shell.query_length = 640;
         shell.set_length = 0;

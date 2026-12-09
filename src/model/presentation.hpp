@@ -58,8 +58,24 @@ struct Readout {
     ReadoutPart primary;
     std::array<ReadoutPart, 2> secondary;
 };
+struct ReadoutValue {
+    double value{};
+    Unit unit{Unit::percent};
+    enum class State : std::uint8_t { absent, unavailable, valid } state{};
+    bool operator==(const ReadoutValue &) const = default;
+};
+struct ReadoutValues {
+    std::array<ReadoutValue, 3> parts;
+    std::uint64_t ram_total_bytes{};
+    bool operator==(const ReadoutValues &) const = default;
+};
 // Compact binary units used only in the reserved readout columns (rates imply /s).
 [[nodiscard]] std::wstring readout_quantity(MetricView metric);
+[[nodiscard]] ReadoutValues component_readout_values(unsigned kind, std::size_t disk,
+                                                     const Snapshot &snapshot,
+                                                     const Settings &settings,
+                                                     Clock::time_point now);
+[[nodiscard]] Readout component_readout(unsigned kind, const ReadoutValues &values);
 [[nodiscard]] Readout component_readout(unsigned kind, std::size_t disk, const Snapshot &snapshot,
                                         const Settings &settings, Clock::time_point now);
 } // namespace loadbar

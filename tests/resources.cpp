@@ -47,7 +47,7 @@ void verify_resources(const wchar_t *path, const wchar_t *license) {
     const std::string_view manifest_text(manifest_data, manifest_size);
     for (const auto required : {"level=\"asInvoker\"", "uiAccess=\"false\"", ">PerMonitorV2<",
                                 "Microsoft.Windows.Common-Controls"}) {
-        if (manifest_text.find(required) == std::string_view::npos) {
+        if (!manifest_text.contains(required)) {
             throw std::runtime_error("Required embedded manifest policy missing");
         }
     }
