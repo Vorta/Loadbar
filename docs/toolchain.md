@@ -72,3 +72,40 @@ manifest-only and license-only rebuilds with Ninja. See CMake's
 [LINK_DEPENDS](https://cmake.org/cmake/help/latest/prop_tgt/LINK_DEPENDS.html) and
 [OBJECT_DEPENDS](https://cmake.org/cmake/help/latest/prop_sf/OBJECT_DEPENDS.html) for generator
 limitations. No MSBuild incremental-resource result is claimed.
+
+## Linux (in progress)
+
+The Linux build currently compiles `src/model` and its platform-free tests only. It was
+selected and tested on 2026-12-20 from the installed distribution packages.
+
+| Component | Tested selection |
+| --- | --- |
+| Host | Ubuntu 26.04.1 LTS, x86-64, glibc 2.43 |
+| Compiler | GCC 15.2.0 (`g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0`) |
+| CMake / generator / builder | 4.2.3 / Ninja / 1.13.2 |
+| Actual C++ flag | `-std=c++23` |
+| Presets | `linux-x64-debug`, `linux-x64-release` |
+
+The Linux build is native. Configure requires an x86-64 Linux host and target with no
+cross-compiling, GCC 15.2, and a compiler that reports 64-bit x86-64 code; it keeps the Ninja
+1.13.2 pin. These configure checks only give an early message, because they cannot see every
+flag of every configuration. The authoritative check is `cmake/linux_target_check.cpp`:
+`loadbar_model` compiles it with its real flags, and it stops the build unless the code is
+64-bit x86-64 Linux code (for example with `-m32` in any flags variable). The file includes no
+header, and it is outside `src/` and `tests/`, which the Windows clang-tidy target scans.
+The Linux presets set no MSVC options; configure rejects `LOADBAR_ASAN` and `LOADBAR_ANALYZE`
+there. The same C++23 feature probe runs on both platforms; it checks `__cplusplus` where
+`_MSVC_LANG` does not exist.
+
+Project code compiles with `-Wall -Wextra -Wpedantic -Werror`, UTF-8 input and execution
+character sets, `-fstack-protector-strong` and `-fcf-protection=full`. It omits
+`-Wmissing-field-initializers`. GCC warns when an aggregate initializer omits a member that
+has no default member initializer. Such a member is value-initialized, so the code is correct;
+MSVC `/W4` has no such warning. Debug adds `_GLIBCXX_ASSERTIONS`.
+Release uses `-O2 -DNDEBUG` in place of CMake's `-O3`, to match `/O2`. Ubuntu's GCC also
+enables PIE and `_FORTIFY_SOURCE=3` at `-O2` by default; link-time hardening is not yet set
+explicitly because there is no Linux application binary.
+
+`wchar_t` has 32 bits on Linux. The settings limits count `std::wstring` elements, so they
+count UTF-16 code units on Windows and code points on Linux. Format-check and clang-tidy are
+Windows targets; the Linux host has no pinned LLVM 23.1.7.

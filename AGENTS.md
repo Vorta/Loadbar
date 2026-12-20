@@ -44,6 +44,11 @@ user-selected monitor. Use one application process and enforce one instance per
 user/session. A second launch must expose the existing instance or report it, not reserve
 another region. Keep any IPC local, bounded, and validated; do not add a TCP listener.
 
+Linux with GNOME (Ubuntu) is a second, native platform built from this repository. GTK3,
+Cairo and Pango are approved for its bar, not for the Windows build. The other rules here
+describe the Windows build until a Linux section covers Linux. Linux work must not change
+Windows behavior.
+
 Reserve work area for ordinary maximized applications through a Shell AppBar. Cooperate
 with the taskbar/other AppBars and yield to fullscreen applications. Support the owner's
 three-monitor arrangement, including two portrait displays, without hard-coded geometry.

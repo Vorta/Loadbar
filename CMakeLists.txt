@@ -1,18 +1,47 @@
 cmake_minimum_required(VERSION 4.2)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-set(CMAKE_USER_MAKE_RULES_OVERRIDE_CXX "${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_standard.cmake")
-project(Loadbar VERSION 1.4.0 LANGUAGES CXX RC)
+# A Windows host builds the Windows program and a Linux host the Linux build; the checks below
+# reject other combinations. Only the Windows build needs the MSVC override and resources.
+set(loadbar_languages CXX)
+if(CMAKE_HOST_WIN32)
+    set(CMAKE_USER_MAKE_RULES_OVERRIDE_CXX "${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_standard.cmake")
+    list(APPEND loadbar_languages RC)
+endif()
+project(Loadbar VERSION 1.4.0 LANGUAGES ${loadbar_languages})
 configure_file(resources/loadbar_version.h.in generated/loadbar_version.h @ONLY)
 
-if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
-    message(FATAL_ERROR "Loadbar requires Windows and the pinned x64 MSVC developer environment")
-endif()
-if(NOT CMAKE_VERSION STREQUAL "4.3.1-msvc1")
-    message(FATAL_ERROR "Use the pinned Visual Studio CMake via scripts/enter-dev-shell.ps1")
-endif()
-if(NOT "$ENV{WindowsSDKVersion}" MATCHES "^10\\.0\\.28000\\.0[\\\\/]?$")
-    message(FATAL_ERROR "Select Windows SDK 10.0.28000.0 using scripts/enter-dev-shell.ps1")
+if(CMAKE_HOST_WIN32)
+    if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        message(FATAL_ERROR "Loadbar requires Windows and the pinned x64 MSVC developer environment")
+    endif()
+    if(NOT CMAKE_VERSION STREQUAL "4.3.1-msvc1")
+        message(FATAL_ERROR "Use the pinned Visual Studio CMake via scripts/enter-dev-shell.ps1")
+    endif()
+    if(NOT "$ENV{WindowsSDKVersion}" MATCHES "^10\\.0\\.28000\\.0[\\\\/]?$")
+        message(FATAL_ERROR "Select Windows SDK 10.0.28000.0 using scripts/enter-dev-shell.ps1")
+    endif()
+else()
+    # These checks give an early message. The authoritative target check is
+    # cmake/linux_target_check.cpp, which compiles with the real flags of each configuration;
+    # a configure check cannot see every flag.
+    if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64" OR
+       NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" OR
+       CMAKE_CROSSCOMPILING)
+        message(FATAL_ERROR "The Linux build is native: it requires an x86-64 Linux host and target "
+            "(host: ${CMAKE_HOST_SYSTEM_NAME} ${CMAKE_HOST_SYSTEM_PROCESSOR}, "
+            "target: ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}, cross-compiling: ${CMAKE_CROSSCOMPILING})")
+    endif()
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR NOT CMAKE_CXX_COMPILER_VERSION MATCHES "^15\\.2\\.")
+        message(FATAL_ERROR "The Linux build requires the tested GCC 15.2")
+    endif()
+    if(NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x86_64" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "The Linux build requires 64-bit x86-64 code "
+            "(compiler target: ${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}, pointer: ${CMAKE_SIZEOF_VOID_P} bytes)")
+    endif()
+    if(LOADBAR_ASAN OR LOADBAR_ANALYZE)
+        message(FATAL_ERROR "LOADBAR_ASAN and LOADBAR_ANALYZE are MSVC-only options")
+    endif()
 endif()
 if(CMAKE_GENERATOR MATCHES "^Ninja")
     execute_process(COMMAND "${CMAKE_MAKE_PROGRAM}" --version
@@ -44,7 +73,11 @@ check_cxx_source_compiles([=[
 #include <thread>
 #include <utility>
 
+#if defined(_MSVC_LANG)
 static_assert(_MSVC_LANG >= 202302L);
+#else
+static_assert(__cplusplus >= 202302L);
+#endif
 enum class Choice { selected = 42 };
 int main() {
     auto value = std::expected<void, int>{}.and_then([] {
@@ -101,25 +134,40 @@ if(LOADBAR_ASAN)
 endif()
 
 add_library(loadbar_options INTERFACE)
-target_compile_definitions(loadbar_options INTERFACE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
-    WINVER=0x0A00 _WIN32_WINNT=0x0A00)
-target_compile_options(loadbar_options INTERFACE
-    $<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/Zc:__cplusplus;/Zc:preprocessor;/utf-8;/EHsc;/GS;/guard:cf;/external:env:INCLUDE;/external:W0>)
-target_link_options(loadbar_options INTERFACE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /guard:cf
-    /INCREMENTAL:NO)
-target_compile_options(loadbar_options INTERFACE $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zi>)
-target_link_options(loadbar_options INTERFACE $<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF>)
-if(LOADBAR_ASAN)
-    target_compile_options(loadbar_options INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address;/Zi>)
-endif()
-if(LOADBAR_ANALYZE)
-    target_compile_options(loadbar_options INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/analyze;/analyze:external->)
+if(WIN32)
+    target_compile_definitions(loadbar_options INTERFACE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+        WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_compile_options(loadbar_options INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/Zc:__cplusplus;/Zc:preprocessor;/utf-8;/EHsc;/GS;/guard:cf;/external:env:INCLUDE;/external:W0>)
+    target_link_options(loadbar_options INTERFACE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /guard:cf
+        /INCREMENTAL:NO)
+    target_compile_options(loadbar_options INTERFACE $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zi>)
+    target_link_options(loadbar_options INTERFACE $<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF>)
+    if(LOADBAR_ASAN)
+        target_compile_options(loadbar_options INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address;/Zi>)
+    endif()
+    if(LOADBAR_ANALYZE)
+        target_compile_options(loadbar_options INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/analyze;/analyze:external->)
+    endif()
+else()
+    # The GCC counterpart of /W4 /WX /permissive- /utf-8 /GS /guard:cf. GCC warns when an aggregate
+    # initializer omits a member that has no default member initializer. Such a member is
+    # value-initialized, so the code is correct; MSVC /W4 has no such warning.
+    target_compile_options(loadbar_options INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror;-Wno-missing-field-initializers;-finput-charset=UTF-8;-fexec-charset=UTF-8;-fstack-protector-strong;-fcf-protection=full>)
+    # Bounds-checked standard containers in Debug, like the MSVC debug runtime.
+    target_compile_definitions(loadbar_options INTERFACE $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
 endif()
 
 add_library(loadbar_model STATIC src/model/model.cpp src/model/settings.cpp src/model/settings_form.cpp src/model/geometry.cpp src/model/placement.cpp src/model/snapshot.cpp src/model/layout.cpp src/model/presentation.cpp src/model/session_peaks.cpp src/model/continuity.cpp)
 target_sources(loadbar_model PRIVATE src/model/temperature.cpp)
 target_include_directories(loadbar_model PUBLIC src)
 target_link_libraries(loadbar_model PUBLIC loadbar_options)
+# Linux builds only the model and its tests so far. The rest of this file is the Windows build.
+if(NOT WIN32)
+    include(cmake/linux.cmake)
+    return()
+endif()
 add_library(loadbar_platform STATIC src/platform/desktop.cpp)
 target_link_libraries(loadbar_platform PUBLIC loadbar_model user32 shell32 shcore advapi32
     PRIVATE runtimeobject)

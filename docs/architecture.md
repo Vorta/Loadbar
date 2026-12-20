@@ -1,6 +1,8 @@
 # Architecture
 
 Loadbar is a native Win32 application with four static component libraries and one executable.
+A Linux build is in progress; it compiles only `src/model` and its tests so far
+([toolchain](toolchain.md#linux-in-progress)).
 
 | Directory | Responsibility |
 | --- | --- |

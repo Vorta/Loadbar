@@ -1,5 +1,32 @@
 # Testing and verification
 
+## Linux model build (unreleased)
+
+On 2026-12-20, on Ubuntu 26.04.1 with GCC 15.2.0, CMake 4.2.3 and Ninja 1.13.2, both Linux
+presets configured, built warning-free and passed CTest. The `loadbar-model` test runs the
+platform-free placement, design, readout and model-optimization suites through
+`tests/model_main.cpp`. Debug passed 1/1 in 0.09 s and Release 1/1 in 0.01 s. A separate
+Debug build with `-fsanitize=address,undefined -fno-sanitize-recover=all` also passed.
+
+Commands, from the repository root:
+
+```sh
+cmake --preset linux-x64-debug
+cmake --build --preset linux-x64-debug
+ctest --preset linux-x64-debug
+cmake --preset linux-x64-release
+cmake --build --preset linux-x64-release
+ctest --preset linux-x64-release
+cmake --preset linux-x64-debug -B out/build/linux-sanitize-probe "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+cmake --build out/build/linux-sanitize-probe
+ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
+```
+
+Model cases that live in the Windows runner and in mixed suites (`tests.cpp`, `regression.cpp`,
+`continuity.cpp`, `metrics_upgrade.cpp`, `settings_window.cpp`) do not run on Linux yet.
+There is no Linux telemetry, renderer or window. The Windows presets were not configured,
+built or tested after the build split; that check is pending on a Windows host.
+
 ## Whole-codebase review follow-up (1.4.0)
 
 The corrected tree includes deterministic coverage for session-registration retries
