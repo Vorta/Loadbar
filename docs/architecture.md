@@ -1,8 +1,8 @@
 # Architecture
 
 Loadbar is a native Win32 application with four static component libraries and one executable.
-A Linux build is in progress; it compiles only `src/model` and its tests so far
-([toolchain](toolchain.md#linux-in-progress)).
+A Linux build is in progress; it compiles `src/model`, the Linux telemetry and their tests
+([toolchain](toolchain.md#linux-in-progress), [Linux build](#linux-build-in-progress)).
 
 | Directory | Responsibility |
 | --- | --- |
@@ -11,6 +11,8 @@ A Linux build is in progress; it compiles only `src/model` and its tests so far
 | `src/telemetry` | Discovery, persistent counters, network collection and sampling worker |
 | `src/ui` | Direct2D/DirectWrite rendering and Windows text-scale notifications |
 | `src/app` | Window callbacks, AppBar orchestration, Settings and shutdown |
+| `src/platform/linux` | Linux only: bounded file reads, UTF-8 text and file descriptors |
+| `src/telemetry/linux` | Linux only: procfs/sysfs discovery, collection and the sampling worker |
 
 ## Ownership and delivery
 
@@ -167,3 +169,72 @@ Painted cores are not separate UI Automation elements. List structure is reused 
 Defaults, `resources/loadbar.ico`, manifest, version metadata and the MIT notice are
 embedded. `resources/icon.svg` is editable artwork; it is not loaded at runtime. CMake tracks
 file-backed resource and manifest dependencies explicitly.
+
+## Linux build (in progress)
+
+Linux with GNOME is the second platform. The Linux code is in new files next to the Windows
+code; it changes no existing C++ file. The names of the Linux libraries are in the namespace
+`loadbar::linux_os`. Both platforms share `src/model`: snapshots, rates, statuses, settings, peaks
+and continuity.
+
+The Linux `SamplingWorker` has the same delivery generations, one-slot mailbox, catalogs and worker
+IDs as the Windows worker. After each completed scan, it updates the shared catalog before it checks
+the generation. Thus a delivery always has the catalog of its snapshot, also when a settings change
+discards the sample of that scan. It notifies through an `eventfd` that a GLib main loop can watch.
+The consumer reads the descriptor (`acknowledge`) before `Latest::take`, so a later delivery makes
+it readable again. A worker that fails sets `failed()` and, when no stop was requested, makes the
+descriptor readable.
+
+A change of settings has one path on Linux: `SamplingWorker::configure(settings, paused)`
+restarts the measurement. The collector removes each rate baseline and each temperature reading,
+and a device scan binds the devices again before the next delivery. Thus no value mixes the old
+and the new settings. A resume is such a call, so no rate spans the paused time. The Linux
+application must call it only when the settings or the pause state change, so a restart is
+rare. A partial change cannot keep a baseline or a binding of the old settings.
+
+After a restart, each rate (CPU, disk and network) is warming up for one interval, because it
+needs two counter reads. RAM needs no baseline. A restart keeps the process-wide temperature
+cadence, so no sensor is read sooner than one temperature interval (at least one second) after
+its last read. Thus a temperature can have a value in the first sample, for example after a
+long pause, or it can be warming up for several short samples.
+
+The periodic and the early scans are not settings changes. The CPUs and the interface that stay
+keep their baselines. The binding of a disk is its identity, name, device number and `diskseq`. A
+complete scan in which the binding of any disk changes, also by a disk that appears or goes away,
+restarts the rates of all disks for one interval (a limit of the first build), and so does a
+failed disk scan; a complete scan that changes no binding keeps them.
+
+A sample confirms each binding before it gives a value. For each family, one function removes a
+binding that a sample cannot confirm: `Collector::reject_disk` for a disk,
+`Collector::unbind_network` for the interface and `TemperatureSources::reject` for a temperature
+source. The function removes the baselines and the last reading, marks the device as not bound
+until the next complete scan of its family, and asks for a scan. No other code of a sample changes
+these states. `read_interface` returns a failure with a kind: `binding` (the index is not
+confirmed) reaches `unbind_network`, and `counter` (a value of the confirmed interface) keeps the
+binding and uses the back-off of the provider. `TemperatureSources::copy_to` is the only code that
+copies the temperature readings into a snapshot. It is the last step of the temperature pass, after
+the disk checks of that pass, so each disk of a rejected source shows the rejection in that sample.
+
+The application stops the old worker before it constructs a replacement on the same mailbox, as
+on Windows. The constructor then takes the old delivery out of the mailbox. Thus the pending
+state of the old worker cannot stop the notifications of the new descriptor. The application
+owns the `Inventory`, the `TemperatureCadence`, the peaks and the continuity, as on Windows.
+Only the active worker touches them. The `Inventory` also keeps the WWIDs that two disks
+reported, and the fact that the kernel gave a `diskseq` (`DiskHistory`). When a second disk
+reports the WWID of a known disk, both disks get their path identities, so the known disk
+changes to a path identity one time. From then on these disks keep path identities for the rest
+of the process, also when one of the disks goes away. A scan records each of these facts when it
+reads the disk, also when the scan fails later; a failed scan keeps the last complete disks and
+their bindings. After that fact, a disk without `diskseq` fails the disk scan, also after a
+worker Retry.
+
+Linux identifiers (owner decision, 2026-12-20):
+
+| Item | Value |
+| --- | --- |
+| Executable | `loadbar` |
+| Settings file | `${XDG_CONFIG_HOME:-$HOME/.config}/loadbar/settings` (`encode_settings`, `decode_settings`) |
+| Single-instance lock | `$XDG_RUNTIME_DIR/loadbar.lock` |
+| Bar on the top edge | Below the GNOME top bar |
+
+There is no Linux renderer, window or application yet.

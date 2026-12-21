@@ -5,7 +5,7 @@
 On 2026-12-20, on Ubuntu 26.04.1 with GCC 15.2.0, CMake 4.2.3 and Ninja 1.13.2, both Linux
 presets configured, built warning-free and passed CTest. The `loadbar-model` test runs the
 platform-free placement, design, readout and model-optimization suites through
-`tests/model_main.cpp`. Debug passed 1/1 in 0.09 s and Release 1/1 in 0.01 s. A separate
+`tests/model_main.cpp`. It took 0.09 s in Debug and 0.01 s in Release. A separate
 Debug build with `-fsanitize=address,undefined -fno-sanitize-recover=all` also passed.
 
 Commands, from the repository root:
@@ -24,8 +24,84 @@ ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
 
 Model cases that live in the Windows runner and in mixed suites (`tests.cpp`, `regression.cpp`,
 `continuity.cpp`, `metrics_upgrade.cpp`, `settings_window.cpp`) do not run on Linux yet.
-There is no Linux telemetry, renderer or window. The Windows presets were not configured,
+There is no Linux renderer or window. The Windows presets were not configured,
 built or tested after the build split; that check is pending on a Windows host.
+
+### Linux telemetry (unreleased)
+
+CTest also runs `loadbar-linux-telemetry` (`tests/linux/`). The runner builds small fake `/proc`
+and `/sys` trees under `<build folder>/linux-fixtures` and removes them when all tests pass. The
+tests cover these areas:
+
+- Parsers: the procfs parsers and malformed text (short, long and incomplete records, two
+  `/proc/diskstats` records with one number or one name, route fields with another width than
+  `%08X` or `%04X`), and the range of each kernel type at its limits (`ifindex`, link `type`,
+  device numbers).
+- Discovery: a hybrid CPU, also with the third PMU list of Arrow Lake-H (`cpu_lowpower`), sibling
+  lists that differ or overlap through an offline CPU, PMU lists that cannot be used, two core
+  classes in one core, one block device of each disk name class, more than 1,024 disks, WWID,
+  model and interface read failures, unknown operational states, and interface names (also with
+  DEL or a C1 control), WWIDs and disk paths that the model cannot keep. A sequence number and a
+  WWID of two disks stay recorded when a later disk fails the scan.
+- Counters: rates over two samples, counters that go back (also one CPU counter while the sums
+  grow), and CPUs that a scan removes or that only `/proc/stat` showed (they ask for a scan).
+- Devices: disks and interfaces that go away, come back or change (`diskseq`, `ifindex` before
+  and after the counters), two `/proc/diskstats` records (a read error that keeps the baseline and
+  the temperature), two hidden paths with the number 0:0 next to two disks (no read error), a
+  disk without `diskseq` after the kernel gave one (the scan fails, also when a new number comes),
+  a kernel that gave no `diskseq`, a rejected disk that stays rejected until
+  the scan and gets no old temperature after it, a disk that goes away before its temperature
+  read, no disk rate across a failed disk scan, WWIDs that two disks share, a scan that changes
+  only a disk label, changes during a scan, and a disk name check that was unknown at the scan.
+- Interface reads: the kind of each failure (`binding` for each `ifindex` failure, also a failed
+  final read and an index outside `int`; `counter` for a value of a confirmed interface), and a
+  final `ifindex` read that fails in a sample (a FIFO `rx_bytes` lets the test change the index
+  between two reads): no rate until the scan, also when the interface is as before again.
+- Network choice: an interface that appears while none is bound, a default route or a link state
+  that changes the automatic choice, no rate of a binding that a sample does not confirm (also when
+  the route returns before the scan), a selected interface that goes down, and a selected interface
+  with a route table that cannot be read. A direct read of an unknown operational state is a read
+  failure.
+- Settings: changes that restart the measurement (interval, interface choice, hidden disks during
+  a failed scan, resume) and hidden families.
+- Temperatures: cadence and back-off, exact sensor labels, malformed "Package id " and "Composite"
+  labels, other labels, channel numbers, read failures during the sensor search, two empty searches
+  with other reasons, and sensors that change after the scan or at a scan (also a sensor that is as
+  before again: no read until the scan). Also a disk that changes before its temperature read (no
+  temperature and no rates; the other namespace of its controller shows the rejection in the same
+  sample), another disk at a controller folder, one read for the NVMe namespaces of one
+  controller, no read of a controller whose disks are hidden, a scan of 1,024 disks, and no device
+  limits.
+- Drive power: no read on a sleeping controller or with a missing, failed or unknown power state,
+  a read with the state `unsupported`, a check before each sensor read (a FIFO input lets the
+  test change the state between two reads), and the sensor check on a sleeping controller.
+- Worker: the `eventfd` delivery, pause, failure, replacement and catalog.
+
+Five temperature tests count file opens with `inotify`. A UNIX socket in the fake tree gives the
+ENXIO of a SCSI `device/wwid`. The worker catalog test waits for the 2-second spacing of an
+early scan.
+
+On 2026-12-20 both presets passed 2/2 (Debug: telemetry 2.97 s). Builds with
+`-fsanitize=address,undefined` and with `-fsanitize=thread` also passed 2/2. clang-format 22.1.2
+(not the pinned 23.1.7) with the repository `.clang-format` found no difference in the Linux
+files and in the existing files under `src/` and `tests/`. The format-check target with the
+pinned 23.1.7 was not run on Windows.
+
+The read-only probe reads the real machine, prints text and writes nothing. It needs no root:
+
+```sh
+cmake --build --preset linux-x64-debug --target loadbar_linux_probe
+out/build/linux-x64-debug/loadbar_linux_probe --read-only 8
+```
+
+On the test laptop (Core Ultra 9 185H, one NVMe disk, Wi-Fi), the probe ran next to
+`mpstat`, `iostat -x`, `sar -n DEV`, `free -b` and hwmon files read by hand, with two busy
+loops and 32 MiB/s of direct disk reads and writes. Per-second values agreed within the
+sampling offset: CPU 100% on the loaded CPUs and the mean within 0.06 point of `mpstat`, disk
+throughput within 0.04% and active time within 0.2 point of `iostat` `%util`, network rates
+within 1.5% of `sar`, RAM used equal to `free` (total minus available) in 7 of 8 samples, and
+package and NVMe composite temperatures within one degree of hwmon read by hand. These checks
+show the sources and units, not a performance gate.
 
 ## Whole-codebase review follow-up (1.4.0)
 

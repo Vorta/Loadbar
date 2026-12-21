@@ -163,7 +163,7 @@ add_library(loadbar_model STATIC src/model/model.cpp src/model/settings.cpp src/
 target_sources(loadbar_model PRIVATE src/model/temperature.cpp)
 target_include_directories(loadbar_model PUBLIC src)
 target_link_libraries(loadbar_model PUBLIC loadbar_options)
-# Linux builds only the model and its tests so far. The rest of this file is the Windows build.
+# cmake/linux.cmake has the Linux targets. The rest of this file is the Windows build.
 if(NOT WIN32)
     include(cmake/linux.cmake)
     return()

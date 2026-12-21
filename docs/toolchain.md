@@ -75,8 +75,10 @@ limitations. No MSBuild incremental-resource result is claimed.
 
 ## Linux (in progress)
 
-The Linux build currently compiles `src/model` and its platform-free tests only. It was
-selected and tested on 2026-12-20 from the installed distribution packages.
+The Linux build compiles `src/model`, the Linux telemetry library (`src/platform/linux`,
+`src/telemetry/linux`), their tests and, on request, the read-only probe. It was selected and
+tested on 2026-12-20 from the installed distribution packages. The Linux targets are in
+`cmake/linux.cmake`. The telemetry links the system thread library (`Threads::Threads`).
 
 | Component | Tested selection |
 | --- | --- |
@@ -93,19 +95,31 @@ flag of every configuration. The authoritative check is `cmake/linux_target_chec
 `loadbar_model` compiles it with its real flags, and it stops the build unless the code is
 64-bit x86-64 Linux code (for example with `-m32` in any flags variable). The file includes no
 header, and it is outside `src/` and `tests/`, which the Windows clang-tidy target scans.
-The Linux presets set no MSVC options; configure rejects `LOADBAR_ASAN` and `LOADBAR_ANALYZE`
-there. The same C++23 feature probe runs on both platforms; it checks `__cplusplus` where
-`_MSVC_LANG` does not exist.
+The Linux presets set the MSVC-only options `LOADBAR_ASAN` and `LOADBAR_ANALYZE` to `OFF`, and
+configure stops on Linux when one of them is on. The same C++23 feature probe runs on both
+platforms; it checks `__cplusplus` where `_MSVC_LANG` does not exist.
 
 Project code compiles with `-Wall -Wextra -Wpedantic -Werror`, UTF-8 input and execution
-character sets, `-fstack-protector-strong` and `-fcf-protection=full`. It omits
-`-Wmissing-field-initializers`. GCC warns when an aggregate initializer omits a member that
-has no default member initializer. Such a member is value-initialized, so the code is correct;
-MSVC `/W4` has no such warning. Debug adds `_GLIBCXX_ASSERTIONS`.
+character sets, `-fstack-protector-strong` and `-fcf-protection=full`. It adds
+`-Wno-missing-field-initializers`, which stops that warning of `-Wextra`. GCC warns when an
+aggregate initializer omits a member that has no default member initializer. Such a member is
+value-initialized, so the code is correct; MSVC `/W4` has no such warning. Debug adds
+`_GLIBCXX_ASSERTIONS`.
 Release uses `-O2 -DNDEBUG` in place of CMake's `-O3`, to match `/O2`. Ubuntu's GCC also
 enables PIE and `_FORTIFY_SOURCE=3` at `-O2` by default; link-time hardening is not yet set
 explicitly because there is no Linux application binary.
 
 `wchar_t` has 32 bits on Linux. The settings limits count `std::wstring` elements, so they
 count UTF-16 code units on Windows and code points on Linux. Format-check and clang-tidy are
-Windows targets; the Linux host has no pinned LLVM 23.1.7.
+Windows targets; the Linux host has no pinned LLVM 23.1.7. It has clang-format 22.1.2 from the
+distribution, which is not the pinned version.
+
+The Windows format-check target reads every `.cpp` and `.hpp` file under `src/` and `tests/`,
+also the Linux files. The clang-tidy target reads only the `.cpp` files there, and it gets a
+Windows command also for a file that is not in the Windows build. For this reason, each Linux
+`.cpp` file is empty unless `__linux__` is defined: its code and its includes are inside
+`#if defined(__linux__)`. The Linux headers have no guard. Only such `.cpp` files include them,
+so clang-tidy does not read them. The Linux files must also pass the Windows clang-format check.
+On 2026-12-20, clang-format 22.1.2 with the repository `.clang-format` found no difference in
+the Linux files and in the existing files under `src/` and `tests/`. The format-check target
+with the pinned 23.1.7 was not run on Windows yet.
