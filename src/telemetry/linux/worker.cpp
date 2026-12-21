@@ -18,7 +18,8 @@ namespace {
 FileDescriptor create_event() {
     FileDescriptor event(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     if (!event) {
-        throw std::system_error(errno, std::generic_category(), "eventfd");
+        const int event_error = errno;
+        throw std::system_error(event_error, std::generic_category(), "eventfd");
     }
     return event;
 }

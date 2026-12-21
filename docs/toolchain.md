@@ -76,9 +76,11 @@ limitations. No MSBuild incremental-resource result is claimed.
 ## Linux (in progress)
 
 The Linux build compiles `src/model`, the Linux telemetry library (`src/platform/linux`,
-`src/telemetry/linux`), their tests and, on request, the read-only probe. It was selected and
-tested on 2026-12-20 from the installed distribution packages. The Linux targets are in
-`cmake/linux.cmake`. The telemetry links the system thread library (`Threads::Threads`).
+`src/telemetry/linux`), the settings file and the single-instance lock (`src/platform/linux`),
+the renderer (`src/ui/linux`), their tests and, on request, the read-only probe and the render
+tool. It was selected and tested on 2026-12-20 and 2026-12-21 from the installed distribution
+packages. The Linux targets are in `cmake/linux.cmake`. The telemetry links the system thread
+library (`Threads::Threads`).
 
 | Component | Tested selection |
 | --- | --- |
@@ -87,6 +89,24 @@ tested on 2026-12-20 from the installed distribution packages. The Linux targets
 | CMake / generator / builder | 4.2.3 / Ninja / 1.13.2 |
 | Actual C++ flag | `-std=c++23` |
 | Presets | `linux-x64-debug`, `linux-x64-release` |
+
+The renderer links Cairo, PangoCairo, PangoFT2 and fontconfig as the imported target
+`PkgConfig::LOADBAR_CAIRO` (`pkg_check_modules`). The minimum versions in `cmake/linux.cmake`
+(Cairo 1.14, Pango 1.44) are the versions that added the newest functions that the code calls;
+the code calls `cairo_set_hairline` of Cairo 1.18 only behind a version check. fontconfig has no
+minimum version. Only these versions were tested:
+
+| Package | Tested version |
+| --- | --- |
+| `libcairo2-dev` | 1.18.4-3 (Cairo 1.18.4) |
+| `libpango1.0-dev` | 1.57.0-1ubuntu0.1 (Pango, PangoCairo and PangoFT2 1.57.0) |
+| `libfontconfig-dev` | 2.17.1-3ubuntu1 (fontconfig 2.17.1) |
+| `pkgconf` | 2.5.1-4 |
+
+`libpango1.0-dev` also needs the development files of GLib (2.88.0), HarfBuzz (12.3.2) and
+FreeType (2.14.2). The renderer uses `resources/fonts/GeistMono.ttf` (SIL Open Font License 1.1,
+`resources/fonts/OFL.txt`). Each build of an executable that uses the renderer copies both files
+into `fonts/` of the folder of that executable; it installs no font into the system.
 
 The Linux build is native. Configure requires an x86-64 Linux host and target with no
 cross-compiling, GCC 15.2, and a compiler that reports 64-bit x86-64 code; it keeps the Ninja

@@ -1,0 +1,6 @@
+# LeakSanitizer suppressions for the Linux sanitizer run of the tests:
+#   LSAN_OPTIONS=suppressions=<repository>/tests/linux/lsan.supp ctest --test-dir <build folder>
+# fontconfig loses 320 bytes in FcInit while it reads the system configuration (seen with
+# fontconfig 2.17.1). A program that only calls FcInit() shows the same leak. The fallback font
+# tests call FcInit through Pango.
+leak:FcInit

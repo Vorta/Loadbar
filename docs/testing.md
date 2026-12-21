@@ -24,14 +24,16 @@ ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
 
 Model cases that live in the Windows runner and in mixed suites (`tests.cpp`, `regression.cpp`,
 `continuity.cpp`, `metrics_upgrade.cpp`, `settings_window.cpp`) do not run on Linux yet.
-There is no Linux renderer or window. The Windows presets were not configured,
+There is no Linux window. The Windows presets were not configured,
 built or tested after the build split; that check is pending on a Windows host.
 
 ### Linux telemetry (unreleased)
 
 CTest also runs `loadbar-linux-telemetry` (`tests/linux/`). The runner builds small fake `/proc`
-and `/sys` trees under `<build folder>/linux-fixtures` and removes them when all tests pass. The
-tests cover these areas:
+and `/sys` trees under `<build folder>/linux-fixtures` and removes them when all tests pass. With
+a multi-configuration generator (for example Ninja Multi-Config), the folder is
+`<build folder>/<configuration>/linux-fixtures`, so the tests of two configurations can run at the
+same time. The tests cover these areas:
 
 - Parsers: the procfs parsers and malformed text (short, long and incomplete records, two
   `/proc/diskstats` records with one number or one name, route fields with another width than
@@ -102,6 +104,149 @@ throughput within 0.04% and active time within 0.2 point of `iostat` `%util`, ne
 within 1.5% of `sar`, RAM used equal to `free` (total minus available) in 7 of 8 samples, and
 package and NVMe composite temperatures within one degree of hwmon read by hand. These checks
 show the sources and units, not a performance gate.
+
+### Linux renderer, settings file and lock (unreleased)
+
+CTest also runs `loadbar-linux-desktop` (`tests/linux/desktop_main.cpp`). It needs no display.
+The runner writes its files under `<build folder>/linux-desktop-fixtures` and removes them when
+all tests pass. The fallback font tests read the system fonts through fontconfig. For this test,
+CTest sets `HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` to folders under
+`<build folder>/linux-desktop-home` and removes `FONTCONFIG_FILE`, `FONTCONFIG_PATH` and
+`FONTCONFIG_SYSROOT`. fontconfig thus reads the configuration of the system, and not the font
+folders, the fontconfig settings or the font cache of the user. With a multi-configuration
+generator, both folders are under `<build folder>/<configuration>`.
+When a font folder has no current cache, fontconfig writes one into the first cache folder of
+that configuration that the test user can write. On the tested system, only root can write the
+first one (`/var/cache/fontconfig`), so the cache goes under the test home. The settings tests
+stop a run as root before the renderer tests. Pango initializes this system configuration also
+when the renderer uses the application font. The renderer tests draw the invented cases of
+`tests/linux/render_cases.cpp` on Cairo image surfaces.
+No check needs the exact pixels of a font. The tests cover these areas:
+
+- Renderer: the cores and the meters are at the positions of the model layout and have the
+  colors of their values. The RAM meter of each state (valid, warming up, stale, unavailable,
+  error, retained) has its own colors at three known points. A retained value draws the same
+  frame as the valid value. A hot core has a glow and an idle core has none. The hover values stay
+  in the graphic boxes. The readout text of a left edge is the text of the right edge turned
+  through 180 degrees, and its length is the width of the text of a top edge. Scale 2 gives two
+  times the pixels in each direction, the same colors and a border of one device pixel. A surface
+  of 92 device pixels at scale 1.5 (61.33 DIPs) has the far border on its last whole pixel.
+  A context with a changed Cairo state (a path, the operator, the source, the line width, cap,
+  join, miter limit and dash, the fill rule, the antialias, the tolerance, a hairline with Cairo
+  1.18 or newer, the font options and the font size) gives the frame of a new context. After the
+  frame, the context has its operator, line width, fill rule and antialias again and no current
+  point. The test program replaces `cairo_image_surface_create` (for a glow mask),
+  `cairo_font_options_create` and `cairo_scaled_font_create` with functions that count their
+  calls and can make one selected call fail. For each call of the three functions in a frame of
+  the valid case, a new renderer draws a frame in which only that call fails. A call that fails
+  the frame leaves no layout and no path; a call that the frame does not need gives the good
+  frame. The next frame has the pixels and the layout of the frame of a new renderer, and each
+  function has a call that fails the frame. With Pango 1.57.0 the frame makes 2 glow masks, 9
+  font options and 3 scaled fonts; 7 of the font options are not needed for this frame (the
+  options of the image surface, and two for the metrics of each font). After a good frame, a
+  context in an error state, a finished surface and a failed glow mask each fail the frame and
+  leave no layout (`hit_test` gives 0). A context with a path and a current point of the caller
+  has neither after a good frame and after a frame with no font. A size with a value that is not a
+  number, infinite, 0, negative or just outside a range of the model (`BarSize`) draws nothing
+  and leaves no layout and no path, and the ends of the ranges are accepted. Also the mark of a
+  fallback monitor, a bar that is too small, a Cairo context in an error state, and each case on
+  each edge at scales 1 and 2.
+- Font: Geist Mono loads from the copy next to the test. A missing file, a file that is not a
+  font and a font file of another family (the system sans-serif font) give the fallback font with
+  a reason and the same gauge colors. With a fontconfig configuration with no font (a file in the
+  test folder that the test makes the current configuration), a missing font file gives an empty
+  family, a reason with the file name, and a frame that fails, draws nothing and leaves no layout.
+  A font file that is removed before the first frame fails the frame. A font file that is removed
+  after a good frame fails the next frame with another transformation, which uses the texts of
+  the cache. Pango writes warnings for both. Geist Mono has
+  each character of the texts of the cases. The tests need a system sans-serif font that is not
+  Geist Mono and a system monospace font.
+- Settings file: the `XDG_CONFIG_HOME` and `HOME` rules, a missing file, the first file (its text,
+  the modes 0600 and 0700, no temporary file), a symbolic link whose target is missing (the first
+  file does not replace it, the load gives ENOENT, and no temporary file stays), a round trip with
+  quoted and non-ASCII identifiers, a text without a line end, a file that does not decode (also
+  in a folder that is not writable: the decode error, no write), a file that is not UTF-8, a file
+  over the size limit and at the limit, a folder or a FIFO in place of the file, settings that are
+  not valid, a folder that is not writable and a folder that cannot be made. Under umask 0777, a
+  replace and the first file in a folder that exists give a file with mode 0600 that the next
+  read opens. These tests need a user that is not root.
+- Lock: the `XDG_RUNTIME_DIR` rules, the first holder, a second holder in this process and in a
+  child process (an empty result, not an error), a released lock, a symbolic link and a missing
+  folder. The lock file has mode 0600 and the sticky bit, also after a second lock of a file that
+  has the bit already.
+- C++ allocations: the test program replaces the global `operator new` and `operator delete`
+  (`tests/linux/allocation_failure.cpp`), so that one C++ allocation of the test thread fails: a
+  throwing form throws `std::bad_alloc`, and a nothrow form gives null. For each entry point, run
+  n makes allocation n of the call fail, for n = 1, 2, 3 and on, until a call makes fewer than n
+  allocations; that call must succeed. Each run must end with an exception, an error value,
+  false (for `draw`) or the result of a call with no failure, and must leave the open file
+  descriptors (`/proc/self/fd`) as they were. The process must not end. The entry points and
+  their checks:
+  - `settings_path`, `read_settings`, `write_settings` over a good file, and `load_settings` with
+    no file, with a good file and with a damaged file. The settings folder holds no name other
+    than the settings file. A failed write leaves the old settings, a failed load with no file
+    leaves no file or the first file, and a good or a damaged file does not change. A short text
+    of `encode_settings` (its stream can fail with no exception) thus cannot get into the file.
+  - `lock_path`, and `acquire_instance` of a free lock and of a lock that another descriptor
+    holds. After a failed `acquire_instance`, a new call gets the lock.
+  - `default_font_file`, the `Renderer` constructor with the application font and with a missing
+    font file, `Renderer::draw` of the valid case on a new renderer, and `hit_test`. The test
+    program also replaces `FcConfigCreate`, `FcConfigReference` and `FcConfigDestroy` to count
+    the fontconfig configurations: after each run of the constructor, the count is the count
+    before the run. A failed `draw` leaves no layout and no path, and the next frame has the
+    pixels and the layout of the frame of a new renderer.
+
+  The allocations of C code (GLib, Pango, Cairo, fontconfig) are not counted. An allocation
+  failure inside GLib ends the process. With GCC 15.2 and the `libstdc++.so.6.0.35` of the tested
+  system (package `libstdc++6` 16-20260322), both presets have these counts of failure points:
+  `settings_path` 12, `read_settings` 7, `write_settings` 40, `load_settings` 28 (no file), 7
+  (good file) and 7 (damaged file), `lock_path` 4, `acquire_instance` 0, the constructor 0
+  (application font) and 3 (missing font file), `draw` 40 and `hit_test` 0. The constructor with
+  the application font makes no C++ allocation, because each text fits in the buffer of
+  `std::string` (15 bytes). For the same reason `default_font_file` has 17 in Debug and 21 in
+  Release: the names of the build folders have different lengths. The stream of
+  `decode_settings` gives no settings when its allocation fails, so 3 points of `read_settings`
+  give the decode error of a good file.
+
+The render tool writes a PNG file of one case. It is not built by default and not installed:
+
+```sh
+cmake --build --preset linux-x64-debug --target loadbar_linux_render
+out/build/linux-x64-debug/loadbar_linux_render --list
+out/build/linux-x64-debug/loadbar_linux_render readme top 1920 60 1 out/readme.png
+```
+
+The tool, and the test program when you start it by hand, use the environment of the caller:
+fontconfig reads the font folders and the settings of the caller and can update the font cache of
+the caller. To keep them out, set `HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`
+to folders under `out/` and remove `FONTCONFIG_FILE`, `FONTCONFIG_PATH` and `FONTCONFIG_SYSROOT`.
+
+The arguments are the case, the edge, the length (1 to 16384) and the thickness (0 to 16384) in
+whole DIPs, the device scale (1, 2, 3 or 4) and the file, as a window of GTK 3 has whole logical
+pixels and a whole scale. Another value gives the usage text and exit code 2. A thickness under
+the minimum of the model layout is raised to that minimum, rounded up to a whole DIP. The PNG file
+has the length and the thickness times the scale in pixels. A PNG file with more than 32767
+pixels in one direction, the limit of Cairo, gives a message and exit code 2 before the tool
+makes the surface. The renderer tests check the argument function and the limit function of the
+tool and that Cairo has the same limit; the exit codes of the tool have no automatic test. The
+case `readme` is the first frame of `tests/readme_frames.cpp`. On 2026-12-21 its PNG differed
+from the first frame of `docs/media/loadbar-readout-demo.gif` by more than 30 (the sum of the three
+channels) in 3.1% of the pixels, at the edges of shapes and in the text. The case
+`readme-graphics` differed from the first frame of `docs/media/loadbar-demo.gif` in 0.8% of the
+pixels.
+
+Pango initializes the system configuration of fontconfig (`FcInit`), and fontconfig 2.17.1 loses
+320 bytes there; a program that only calls `FcInit()` shows the same leak. The sanitizer build of
+the first section therefore needs the suppression file of the tests:
+
+```sh
+LSAN_OPTIONS=suppressions=$PWD/tests/linux/lsan.supp ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
+```
+
+On 2026-12-21 both presets passed 3/3 with no warning (Debug: desktop 2.65 s). A build with
+`-fsanitize=address,undefined` passed 3/3 with this suppression file and gave no UBSan report.
+In that build the render tool wrote the same PNG files as the Debug build. clang-format 22.1.2
+found no difference in the new Linux files.
 
 ## Whole-codebase review follow-up (1.4.0)
 

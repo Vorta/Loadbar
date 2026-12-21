@@ -1,7 +1,8 @@
 # Architecture
 
 Loadbar is a native Win32 application with four static component libraries and one executable.
-A Linux build is in progress; it compiles `src/model`, the Linux telemetry and their tests
+A Linux build is in progress; it compiles `src/model`, the Linux telemetry, the Linux renderer,
+the settings file, the single-instance lock and their tests
 ([toolchain](toolchain.md#linux-in-progress), [Linux build](#linux-build-in-progress)).
 
 | Directory | Responsibility |
@@ -11,8 +12,9 @@ A Linux build is in progress; it compiles `src/model`, the Linux telemetry and t
 | `src/telemetry` | Discovery, persistent counters, network collection and sampling worker |
 | `src/ui` | Direct2D/DirectWrite rendering and Windows text-scale notifications |
 | `src/app` | Window callbacks, AppBar orchestration, Settings and shutdown |
-| `src/platform/linux` | Linux only: bounded file reads, UTF-8 text and file descriptors |
+| `src/platform/linux` | Linux only: file reads, UTF-8 text, descriptors, settings file and lock |
 | `src/telemetry/linux` | Linux only: procfs/sysfs discovery, collection and the sampling worker |
+| `src/ui/linux` | Linux only: Cairo/Pango rendering and the application font |
 
 ## Ownership and delivery
 
@@ -237,4 +239,82 @@ Linux identifiers (owner decision, 2026-12-20):
 | Single-instance lock | `$XDG_RUNTIME_DIR/loadbar.lock` |
 | Bar on the top edge | Below the GNOME top bar |
 
-There is no Linux renderer, window or application yet.
+The Linux renderer (`src/ui/linux`) draws one frame onto a `cairo_t` with Cairo and Pango. It needs
+no display: the tests and the render tool draw on Cairo image surfaces. Each frame that `draw`
+starts makes the layout again with `make_snapshot_layout` and `snap_layout` (96 DPI times the device
+scale); no frame uses the layout of an earlier frame. The presentation values, the geometry and most
+colors come from `src/model`. The colors of an inactive logical processor, of the overlay
+backgrounds and of the fallback mark are values in the renderer, as in the Windows renderer. The
+order of the drawing, the icons, the status marks, the glow masks (at most 32 masks and 16 MiB), the
+text sizes and the rotated text of a left or right edge are the same as in the Windows renderer. The
+Linux renderer has no high-contrast mode. When the layout does not fit, it shows "Layout needs more
+space" without "open Settings".
+
+`Renderer::draw` draws in the user space and inside the clip of the caller. It gives the path, the
+operator, the line width, cap, join and miter limit, the dash, the fill rule, the antialias, the
+tolerance and (with Cairo 1.18 or newer) the hairline the values of a new context. The frame sets
+the source before each use, and Pango sets its own font for each text. At the end the caller gets
+its state again, but with no path and no current point, also after a frame that failed. The bar size
+times the device scale must be a whole number of device pixels; the render tool takes a size in
+whole DIPs and a whole scale. `draw` returns false when the context is null or is in an error state
+before or after the frame, when no font is available, when the size is outside the ranges of the
+model (a width or a height of 1 to 100000 DIPs, a device scale of 0.5 to 10 and a text scale of 1 to
+2.25), when Cairo cannot make a glow mask, the font options or the font of a text (for example after
+the font file was removed), and when an exception stops the frame. The caller can draw again later.
+After a font that Cairo cannot make, the renderer clears its text cache and the font cache of the
+font map, so the next frame makes its fonts again. After false, `layout()` is empty and `hit_test`
+gives 0. The fonts of a text are checked each time a frame draws it, also for a text of the cache,
+because a change of the Pango context (another scale or transformation) gives a text new fonts.
+
+The renderer loads the font file that the caller gives into a private fontconfig configuration that
+has only this font and no cache folder, so fontconfig writes no cache for it. The renderer installs
+no font and adds no font or configuration to the system or the user. When Pango makes its first font
+map, it also initializes the system configuration of fontconfig (`FcInit`). fontconfig can then
+update its cache of the system and user font folders in the cache folder of the user, as in each
+program that uses fontconfig. `default_font_file()` gives `fonts/GeistMono.ttf` next to the
+executable. Each build of an executable that uses the renderer copies the font and `OFL.txt` into
+`fonts/` of the folder of that executable, for each generator, configuration and output folder. A
+changed font file is copied again at the next build. When the file does not load as Geist Mono,
+the renderer uses the Pango system font map with the family `monospace`, and `font_status()` gives
+the reason. When the system has no font for `monospace` either, `font_status().family` is empty, and
+`draw` returns false and draws nothing. The renderer makes its font map one time and does not try
+again. When an exception stops the constructor, it releases the configuration and the font map.
+`Renderer::hit_test` finds the same gauges as `tooltip_target` on Windows, and `Renderer::layout()`
+gives the layout of the last frame to `metric_tooltip`.
+
+`settings_path()` gives `$XDG_CONFIG_HOME/loadbar/settings` when `XDG_CONFIG_HOME` is an absolute
+path, and `$HOME/.config/loadbar/settings` when it is not; when `HOME` is not an absolute path
+either, it gives an error. `load_settings` accepts a regular file of at most
+`kMaximumSettingsBytes`, requires UTF-8, and decodes with `decode_settings`. It refuses a larger
+file, but it can read up to 65,536 bytes more than the limit before it finds that. A missing file
+becomes the first file: the model defaults with the GPU family hidden. `load_settings` writes the
+first file into a new temporary file in the same folder after it gives that file mode 0600 with
+`fchmod` (the umask has no effect on `fchmod`). Then it calls `fsync` and gives the file the
+settings path with `link`, which never replaces a file. When something is at the path at that time
+(a file that another program made after the read, or a symbolic link whose target is missing),
+`load_settings` reads the path one time again and gives that result. On a file system with no hard
+links (for example FAT or exFAT), `link` fails, and `load_settings` gives that error and writes no
+settings file. A load error never changes the file. `write_settings` writes a temporary file in the
+same way and renames it into place; a symbolic link at the path is replaced. Before a write makes a
+folder or a file, it decodes the text again: when an allocation of the stream of
+`encode_settings` fails, the stream can give a short text and no exception. A text that does not
+decode to the same settings gives an error, and no file changes. An owner removes the temporary
+name on each path, also when an exception passes, unless an unlink fails; after `link`, the
+temporary name is a second name of the settings file, and the owner removes it. Both make a missing
+folder with mode 0700, less the bits of the umask. When the umask removes the write or the search
+bit of the owner, the write fails for a user that is not root; the folders that it made stay, and no
+file changes. `lock_path()` requires an absolute `XDG_RUNTIME_DIR`. `acquire_instance` opens or
+makes the lock file (not through a symbolic link) and takes a non-blocking `flock`. An empty result
+means that another holder has the lock. After it takes the lock, it gives the file mode 0600 and the
+sticky bit with `fchmod`. The XDG Base Directory Specification lets the system remove a file of
+`$XDG_RUNTIME_DIR` that was not used for 6 hours unless it has this bit. When `fchmod` fails, the
+lock stays. If a user or a program removes the lock file while Loadbar holds the lock, a second
+Loadbar can start.
+
+The renderer, the font map, the settings file and the lock give each resource a scoped owner in
+the statement that makes it: a file descriptor, a temporary file name, a fontconfig configuration,
+a Pango or Cairo object. The code releases each resource when an exception passes. `draw` returns
+false when an allocation fails. An allocation failure inside GLib, which Pango uses, ends the
+process.
+
+There is no Linux window or application yet.
