@@ -1,7 +1,9 @@
 # Contributing to Loadbar
 
 Thanks for helping improve Loadbar. This is a native Windows project with no third-party
-runtime dependencies. Read [AGENTS.md](AGENTS.md) for the project contract and
+runtime dependencies. The unreleased Linux build uses GTK 3, Cairo and Pango; its tools and
+checks are in [docs/toolchain.md](docs/toolchain.md#linux-in-progress) and
+[docs/testing.md](docs/testing.md). Read [AGENTS.md](AGENTS.md) for the project contract and
 [docs/architecture.md](docs/architecture.md) for component boundaries.
 
 ## Report a problem

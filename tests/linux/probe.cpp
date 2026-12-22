@@ -66,6 +66,9 @@ void print_catalog(const loadbar::Catalog &catalog) {
         if (processor.efficiency_class) {
             kind = std::format("class {}", *processor.efficiency_class);
         }
+        if (processor.low_power) {
+            kind += ", low-power";
+        }
         std::cout << std::format("  cpu{} core {} {}\n", number, processor.core, kind);
     }
     for (const auto &disk : catalog.disks) {

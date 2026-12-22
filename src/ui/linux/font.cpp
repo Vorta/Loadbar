@@ -10,6 +10,7 @@
 #include <array>
 #include <cerrno>
 #include <memory>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace loadbar::linux_os {
@@ -98,8 +99,19 @@ Result<Path> default_font_file() {
     if (static_cast<std::size_t>(length) >= buffer.size()) {
         return std::unexpected(Error{L"Read /proc/self/exe over the size limit", ENAMETOOLONG});
     }
-    const Path executable(std::string(buffer.data(), static_cast<std::size_t>(length)));
-    return executable.parent_path() / "fonts" / "GeistMono.ttf";
+    return font_file_near(Path(std::string(buffer.data(), static_cast<std::size_t>(length))));
+}
+Path font_file_near(const Path &executable) {
+    const auto folder = executable.parent_path();
+    auto first = folder / "fonts" / "GeistMono.ttf";
+    for (auto candidate :
+         {first, folder.parent_path() / "share" / "loadbar" / "fonts" / "GeistMono.ttf"}) {
+        struct stat status{};
+        if (::stat(candidate.c_str(), &status) == 0 && S_ISREG(status.st_mode)) {
+            return candidate;
+        }
+    }
+    return first;
 }
 } // namespace loadbar::linux_os
 #endif

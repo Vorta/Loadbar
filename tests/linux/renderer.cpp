@@ -553,6 +553,42 @@ void layout_tests() {
     require(frame.at(0, 0) == pixel(kBorder) && frame.at(0, frame.height() - 1) == pixel(kBorder),
             "A horizontal bar has a border line at the top and at the bottom");
 }
+// The bar gives Renderer::layout() to metric_tooltip. The text must be the text of the model
+// layout, on each gauge and between two blocks.
+void tooltip_tests() {
+    const auto item = find_case("two-disks");
+    Renderer renderer(font_file());
+    const auto size = bar_size(item, Edge::top, 1920, 1);
+    (void)draw(renderer, item, Edge::top, size);
+    auto expected = make_snapshot_layout(size.bar.width, size.bar.height, Edge::top, item.snapshot,
+                                         1, item.settings);
+    snap_layout(expected, 96);
+    const auto text = [&](const Layout &layout, Box at) {
+        return metric_tooltip(layout, at.x, at.y, item.snapshot, item.settings, render_time());
+    };
+    std::vector<Box> gauges;
+    for (const auto &core : expected.cores) {
+        gauges.push_back(center_box(core.label));
+    }
+    for (const auto &block : expected.blocks) {
+        gauges.push_back(center_box(block.icon));
+        gauges.push_back(center_box(block.graphic));
+    }
+    for (std::size_t i = 1; i < expected.blocks.size(); ++i) {
+        const auto &left = expected.blocks[i - 1].bounds;
+        const auto &right = expected.blocks[i].bounds;
+        const Box space{(left.x + left.width + right.x) / 2, left.y + left.height / 2};
+        const auto hint = text(expected, space);
+        require(renderer.hit_test(space.x, space.y) == 0 && text(renderer.layout(), space) == hint,
+                "The tooltip between two blocks is the text of the model");
+        for (const auto &gauge : gauges) {
+            const auto details = text(expected, gauge);
+            require(renderer.hit_test(gauge.x, gauge.y) != 0 && details != hint &&
+                        text(renderer.layout(), gauge) == details,
+                    "The tooltip on a gauge is the text of the model");
+        }
+    }
+}
 // A logical point on the line from the top left to the bottom right of a status mark, or on
 // the line from the bottom left to the top right, at 1/8 of the width.
 struct MarkPoints {
@@ -1064,7 +1100,7 @@ void glyph_tests() {
         std::vector<std::wstring> texts{cpu_summary(item.snapshot, settings, now),
                                         ram_summary(item.snapshot, now, settings.interval_ms),
                                         ram_capacity_text(item.snapshot, now, settings.interval_ms),
-                                        L"Layout needs more space", L"\u2026"};
+                                        L"Layout needs more space — open Settings", L"\u2026"};
         for (const auto &block : renderer.layout().blocks) {
             const auto readout =
                 component_readout(block.kind, block.disk, item.snapshot, settings, now);
@@ -1205,6 +1241,7 @@ void run_linux_renderer_tests() {
     no_font_tests();
     removed_font_tests();
     layout_tests();
+    tooltip_tests();
     state_tests();
     glow_tests();
     hover_tests();

@@ -11,6 +11,11 @@
 void run_linux_settings_file_tests();
 void run_linux_instance_lock_tests();
 void run_linux_renderer_tests();
+void run_linux_dock_tests();
+void run_linux_application_tests();
+void run_linux_settings_rules_tests();
+void run_linux_pointer_tests();
+void run_linux_bus_start_tests();
 
 // The only argument is the fixture folder. Its name must be "linux-desktop-fixtures", because
 // the runner removes and creates it again.
@@ -28,6 +33,11 @@ int main(int argc, char **argv) {
         run_linux_settings_file_tests();
         run_linux_instance_lock_tests();
         run_linux_renderer_tests();
+        run_linux_dock_tests();
+        run_linux_application_tests();
+        run_linux_settings_rules_tests();
+        run_linux_pointer_tests();
+        run_linux_bus_start_tests();
         std::filesystem::remove_all(base);
         std::cout << "Linux desktop tests passed\n";
         return 0;

@@ -1,6 +1,5 @@
 # Linux build: the shared model, the Linux telemetry, the Cairo/Pango renderer, the settings
-# file, the single-instance lock and their tests. The X11 dock window gets its own source list
-# here when it exists.
+# file, the single-instance lock, the GTK 3 application with its X11 dock window, and their tests.
 
 # Every Linux target links loadbar_model, so this compile with the real flags of each
 # configuration stops any build that does not make 64-bit x86-64 Linux code.
@@ -35,21 +34,68 @@ target_link_libraries(loadbar_linux_ui PUBLIC loadbar_linux_telemetry PkgConfig:
 # each target and configuration depends on the two files: a changed file is copied again at the
 # next build of the target, also when the target does not link again. The stamp is in the build
 # folder, which exists for each generator: Unix Makefiles makes no folder for the output of a
-# custom command.
+# custom command. In a parallel build, two targets can copy into the same folder at the same time,
+# and two copies to the same name can fail. Each target thus copies each file to a name of its own
+# and renames it to the final name: a rename replaces the file in one step.
 function(loadbar_copy_font target)
-    set(files "${PROJECT_SOURCE_DIR}/resources/fonts/GeistMono.ttf"
-        "${PROJECT_SOURCE_DIR}/resources/fonts/OFL.txt")
+    set(source "${PROJECT_SOURCE_DIR}/resources/fonts")
     set(folder "$<TARGET_FILE_DIR:${target}>/fonts")
     set(stamp "${CMAKE_CURRENT_BINARY_DIR}/font-copy-${target}-$<CONFIG>.stamp")
+    set(copies)
+    foreach(name GeistMono.ttf OFL.txt)
+        list(APPEND copies
+            COMMAND "${CMAKE_COMMAND}" -E copy "${source}/${name}"
+                "${folder}/${name}.${target}.part"
+            COMMAND "${CMAKE_COMMAND}" -E rename "${folder}/${name}.${target}.part"
+                "${folder}/${name}")
+    endforeach()
     add_custom_command(OUTPUT "${stamp}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${folder}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${files} "${folder}"
+        ${copies}
         COMMAND "${CMAKE_COMMAND}" -E touch "${stamp}"
-        DEPENDS ${files}
+        DEPENDS "${source}/GeistMono.ttf" "${source}/OFL.txt"
         COMMENT "Copy the application font next to ${target}"
         VERBATIM)
     target_sources(${target} PRIVATE "${stamp}")
 endfunction()
+
+# The parts of the application that need no display: the geometry of the dock window, the link to
+# the sampling worker, the start steps, the settings file after an edge of the menu, the rules
+# and the readings of the Settings window, the pointer state, and the start of the connection to
+# the system bus (GIO of GLib, which GTK 3 also needs). The tests use them.
+pkg_check_modules(LOADBAR_GIO REQUIRED IMPORTED_TARGET gio-2.0)
+add_library(loadbar_linux_app STATIC src/app/linux/dock.cpp src/app/linux/worker_link.cpp
+    src/app/linux/startup.cpp src/app/linux/edge_choice.cpp src/app/linux/settings_rules.cpp
+    src/app/linux/readings.cpp src/app/linux/pointer.cpp src/app/linux/bus_start.cpp)
+target_link_libraries(loadbar_linux_app PUBLIC loadbar_linux_ui loadbar_linux_desktop
+    PkgConfig::LOADBAR_GIO)
+
+# The application: GTK 3 with its X11 backend only. GTK 3.22 added the newest functions that the
+# code calls (the GdkMonitor functions and gtk_menu_popup_at_pointer). The X11 calls set the strut
+# of the dock window. docs/toolchain.md has the versions of the tested build.
+pkg_check_modules(LOADBAR_GTK REQUIRED IMPORTED_TARGET gtk+-3.0>=3.22 gdk-x11-3.0>=3.22 x11)
+add_executable(loadbar src/app/linux/main.cpp src/app/linux/application.cpp
+    src/app/linux/settings_window.cpp src/app/linux/x11.cpp)
+target_link_libraries(loadbar PRIVATE loadbar_linux_app PkgConfig::LOADBAR_GTK)
+loadbar_copy_font(loadbar)
+
+# cmake --install <build folder> --prefix <folder> installs bin/loadbar and the font with its
+# license in share/loadbar/fonts. The program finds the font at ../share/loadbar/fonts from the
+# folder of the executable, so a BINDIR or a DATADIR with another relation gives the fallback font.
+# The check compares the full folders of CMAKE_INSTALL_PREFIX as text. Two relative folders keep
+# their relation with each --prefix of cmake --install; an absolute folder does not move.
+include(GNUInstallDirs)
+get_filename_component(loadbar_font_root "${CMAKE_INSTALL_FULL_BINDIR}/../share" ABSOLUTE)
+get_filename_component(loadbar_data_root "${CMAKE_INSTALL_FULL_DATADIR}" ABSOLUTE)
+if(NOT loadbar_font_root STREQUAL loadbar_data_root)
+    message(WARNING "The installed loadbar looks for its font in "
+        "${loadbar_font_root}/loadbar/fonts (share in the parent folder of CMAKE_INSTALL_BINDIR), "
+        "but CMAKE_INSTALL_DATADIR puts the font in ${loadbar_data_root}/loadbar/fonts. The "
+        "installed loadbar then uses the fallback font.")
+endif()
+install(TARGETS loadbar RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES resources/fonts/GeistMono.ttf resources/fonts/OFL.txt
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/loadbar/fonts")
 
 enable_testing()
 # The folder of the files of the test runs. A multi-configuration generator (for example Ninja
@@ -62,7 +108,7 @@ else()
     set(LOADBAR_TEST_FOLDER "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 add_executable(loadbar_model_tests tests/model_main.cpp tests/placement.cpp tests/design.cpp
-    tests/readout.cpp tests/optimization_model.cpp)
+    tests/readout.cpp tests/optimization_model.cpp tests/low_power_layout.cpp)
 target_link_libraries(loadbar_model_tests PRIVATE loadbar_model)
 add_test(NAME loadbar-model COMMAND loadbar_model_tests)
 set_tests_properties(loadbar-model PROPERTIES TIMEOUT 60)
@@ -87,9 +133,10 @@ set_tests_properties(loadbar-linux-telemetry PROPERTIES TIMEOUT 60)
 # make one C++ allocation fail (tests/linux/allocation_failure.hpp).
 add_executable(loadbar_linux_desktop_tests tests/linux/desktop_main.cpp tests/linux/fixture.cpp
     tests/linux/allocation_failure.cpp tests/linux/render_cases.cpp tests/linux/renderer.cpp
-    tests/linux/settings_file.cpp tests/linux/instance_lock.cpp)
-target_link_libraries(loadbar_linux_desktop_tests PRIVATE loadbar_linux_ui loadbar_linux_desktop
-    ${CMAKE_DL_LIBS})
+    tests/linux/settings_file.cpp tests/linux/instance_lock.cpp tests/linux/dock.cpp
+    tests/linux/application.cpp tests/linux/settings_rules.cpp tests/linux/pointer.cpp
+    tests/linux/bus_start.cpp)
+target_link_libraries(loadbar_linux_desktop_tests PRIVATE loadbar_linux_app ${CMAKE_DL_LIBS})
 loadbar_copy_font(loadbar_linux_desktop_tests)
 add_test(NAME loadbar-linux-desktop
     COMMAND loadbar_linux_desktop_tests "${LOADBAR_TEST_FOLDER}/linux-desktop-fixtures")

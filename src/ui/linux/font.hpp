@@ -55,7 +55,14 @@ class FontMap {
     std::unique_ptr<PangoFontMap, MapDeleter> map_;
     FontStatus status_;
 };
-// The font file next to the executable: <folder of the executable>/fonts/GeistMono.ttf. The
-// build copies the font and its license there.
+// The font file of an executable at `executable` in <prefix>/<folder>: the first regular file of
+// <prefix>/<folder>/fonts/GeistMono.ttf (the build copies the font and its license there) and
+// <prefix>/share/loadbar/fonts/GeistMono.ttf (the install layout, with the executable in
+// <prefix>/bin). The prefix is the parent of the folder in the text of the path, so the path must
+// have no symbolic link in it, as the path of /proc/self/exe. A symbolic link to a regular file
+// counts as a regular file. When neither is a regular file (also when stat fails), the result is
+// the first path, so the reason of the fallback font names it.
+[[nodiscard]] Path font_file_near(const Path &executable);
+// font_file_near() for the executable of this process (/proc/self/exe).
 [[nodiscard]] Result<Path> default_font_file();
 } // namespace loadbar::linux_os

@@ -8,6 +8,7 @@ void run_placement_tests();
 void run_design_tests();
 void readout_tests();
 void run_optimization_model_tests();
+void run_low_power_layout_tests();
 
 int main() {
     try {
@@ -15,6 +16,7 @@ int main() {
         run_design_tests();
         readout_tests();
         run_optimization_model_tests();
+        run_low_power_layout_tests();
         std::cout << "Model tests passed\n";
         return 0;
     } catch (const std::exception &error) {

@@ -11,8 +11,9 @@
 #include <wincodec.h>
 
 namespace {
+// The rectangle grid of the CPU. A test of the squares sets cpu_squares itself.
 loadbar::Settings graphics_only() {
-    return {.always_show_readout = false};
+    return {.cpu_squares = false, .always_show_readout = false};
 }
 void checked(HRESULT result) {
     if (FAILED(result)) {
@@ -117,7 +118,7 @@ void uniform_visibility_render_tests(IWICImagingFactory *wic, ID2D1Factory *fact
             bitmap.Get(), D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE), &target));
         Renderer reused;
         for (unsigned mask : {3U, 2U, 0U, 1U, 3U}) {
-            Settings settings{.always_show_readout = false};
+            Settings settings{.cpu_squares = false, .always_show_readout = false};
             settings.gpu_visible = (mask & 1U) != 0;
             settings.network_visible = (mask & 2U) != 0;
             checked(reused.render_to(target.Get(), snapshot, settings,
@@ -508,7 +509,7 @@ void drive_visibility_render_tests(IWICImagingFactory *wic, ID2D1Factory *factor
         Renderer reused;
         for (bool extras : {true, false}) {
             for (unsigned mask : {0U, 1U, 2U, 3U, 0U}) {
-                Settings settings{.always_show_readout = false};
+                Settings settings{.cpu_squares = false, .always_show_readout = false};
                 settings.gpu_visible = settings.network_visible = extras;
                 for (std::size_t i = 0; i < 2; ++i) {
                     if (mask & (1U << i)) {
@@ -591,7 +592,7 @@ void drive_visibility_render_tests(IWICImagingFactory *wic, ID2D1Factory *factor
             }
         }
     }
-    Settings settings{.always_show_readout = false};
+    Settings settings{.cpu_squares = false, .always_show_readout = false};
     settings.hidden_disks = {L"disk0", L"disk1"};
     auto changed = snapshot;
     changed.disks.push_back({L"new", L"New drive"});
@@ -1410,7 +1411,7 @@ void temperature_invalidation_tests() {
     absent.gpu_temperature = {};
     require(renderer.invalidate_changes(window.value, before, absent, graphics_only()),
             "Temperature removal rebuilds layout");
-    Settings disabled{.always_show_readout = false};
+    Settings disabled{.cpu_squares = false, .always_show_readout = false};
     disabled.show_temperatures = false;
     require(renderer.invalidate_changes(window.value, before, before, disabled),
             "Disabling temperatures requests a layout repaint");
@@ -1530,7 +1531,7 @@ void temperature_visibility_cache_tests(IWICImagingFactory *wic, ID2D1Factory *f
           &snapshot.disks[0].temperature, &snapshot.disks[1].temperature}) {
         reading->metric = {95, Status::valid, Unit::celsius};
     }
-    Settings disabled{.always_show_readout = false};
+    Settings disabled{.cpu_squares = false, .always_show_readout = false};
     disabled.show_temperatures = false;
     for (Edge edge : {Edge::top, Edge::bottom, Edge::left, Edge::right}) {
         const UINT width = horizontal(edge) ? 1400 : 60;
@@ -1854,7 +1855,7 @@ int wmain(int argc, wchar_t **argv) {
                     return S_OK;
                 });
                 auto snapshot = fixture();
-                loadbar::Settings settings{.always_show_readout = false};
+                loadbar::Settings settings{.cpu_squares = false, .always_show_readout = false};
                 checked(renderer.render_to(target.Get(), snapshot, settings,
                                            (horizontal ? loadbar::Edge::top : loadbar::Edge::right),
                                            false, 1, false, false, {}));

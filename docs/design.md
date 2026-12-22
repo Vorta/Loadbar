@@ -17,6 +17,12 @@ visible device graphics divide the remaining row width equally along the negotia
 Each logical processor has a separate tile, ordered by class on hybrid CPUs, then physical
 core and group/number. Hybrid rectangles keep proportional class widths; a performance-class tile
 spans two efficiency-class tile widths plus their gap, with 14/6-DIP reference heights.
+In a class group, the processors with the low-power mark (`Processor::low_power`) come last. The
+other processors of the group start at the start of its rows, and the marked processors end at the
+end of its last row, with the free cells between the two parts. The mark adds no row. On a side
+bar, a row starts at the top on the right edge and at the bottom on the left edge, as the P rows
+do. Only the Linux telemetry sets the mark (for low-power E-cores); the Windows telemetry sets
+none, so the Windows bar does not change.
 Uniform or incompletely classified processors use equally sized squares, left-aligned within the
 CPU widget. A four-core/eight-thread CPU therefore shows eight squares. Squares use a single
 row whenever they fit at the 6-DIP readable minimum, otherwise wrap with 2-DIP reference gaps.
@@ -24,7 +30,7 @@ Their side length fits the existing CPU band. The CPU widget ends at the grid, s
 CPU does not leave a large empty allocation before RAM. At reference scale, hybrid P/E
 tiles prefer 22/10-DIP widths, compressing toward 14/6 DIPs on constrained edges.
 **Display CPU usage always as squares** uses 14/6-DIP P/E sides while keeping class grouping
-and logical-processor siblings. It defaults off; uniform CPUs remain square in either mode.
+and logical-processor siblings. It defaults on; uniform CPUs remain square in either mode.
 Checked mode grows the square grid to use the strip thickness, bounded by the space needed
 for readable device widgets. The CPU allocation follows the fitted grid along the edge;
 remaining device graphics share the space equally.

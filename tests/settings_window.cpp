@@ -78,7 +78,7 @@ void drive_settings_tests() {
               "Only the temperature switch changes collection among these preferences");
     }
     const auto legacy = decode_settings(L"Loadbar 9 0 40 1000 \"\" \"gpu\" \"nic\" 0 1 1 0 0");
-    check(legacy && !legacy->cpu_squares && legacy->show_hover_info &&
+    check(legacy && legacy->cpu_squares && legacy->show_hover_info &&
               legacy->open_task_manager_on_click && legacy->show_tooltips &&
               legacy->show_temperatures && legacy->always_show_readout,
           "Existing settings receive backward-compatible interaction defaults");
@@ -719,15 +719,14 @@ struct SettingsWindowTests {
                     SendMessageW(box, WM_THEMECHANGED, 0, 0);
                     check_checkbox_background(box);
                 }
-                SendMessageW(box, BM_SETCHECK, id == kCpuSquares ? BST_UNCHECKED : BST_CHECKED, 0);
+                SendMessageW(box, BM_SETCHECK, BST_CHECKED, 0);
                 const auto initial = SendMessageW(box, BM_GETCHECK, 0, 0);
-                check(initial == (id == kCpuSquares ? BST_UNCHECKED : BST_CHECKED),
-                      "Preference defaults preserve existing behavior");
+                check(initial == BST_CHECKED, "Preference defaults preserve existing behavior");
                 SendMessageW(box, BM_CLICK, 0, 0);
                 check(app.settings_dirty_ && enabled(kApplySettings) && enabled(kCancelSettings),
                       "Each checkbox participates in the settings draft");
                 const auto draft = settings_from_draft(app.settings_draft());
-                check(draft && (id != kCpuSquares || draft->cpu_squares) &&
+                check(draft && (id != kCpuSquares || !draft->cpu_squares) &&
                           (id != kTemperatures || !draft->show_temperatures) &&
                           (id != kAlwaysReadout || !draft->always_show_readout) &&
                           (id != kHoverInfo || !draft->show_hover_info) &&

@@ -199,6 +199,7 @@ add_executable(loadbar_tests tests/tests.cpp tests/regression.cpp tests/placemen
 target_sources(loadbar_tests PRIVATE tests/temperature.cpp)
 target_sources(loadbar_tests PRIVATE tests/vendor_temperature.cpp)
 target_sources(loadbar_tests PRIVATE tests/readout.cpp)
+target_sources(loadbar_tests PRIVATE tests/low_power_layout.cpp)
 target_link_libraries(loadbar_tests PRIVATE loadbar_telemetry version)
 target_include_directories(loadbar_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(loadbar_tests SYSTEM PRIVATE third_party/nvapi third_party/igcl third_party/adlx)

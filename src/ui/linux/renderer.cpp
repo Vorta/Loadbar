@@ -715,8 +715,7 @@ void Renderer::frame(BarSize size, const Snapshot &snapshot, const Settings &set
     cairo_paint(cairo_);
     cairo_set_operator(cairo_, CAIRO_OPERATOR_OVER);
     if (!layout_.fits) {
-        // The Windows text adds "open Settings"; the first Linux build has no Settings window.
-        const auto message = text(L"Layout needs more space", 2);
+        const auto message = text(L"Layout needs more space — open Settings", 2);
         show(message, 0, (size.height - message.height) / 2, kPrimary);
     } else {
         struct Reading {

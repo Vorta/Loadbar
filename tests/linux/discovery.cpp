@@ -4,7 +4,10 @@
 #include "telemetry/linux/discovery.hpp"
 #include "fixture.hpp"
 
+#include "model/layout.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <format>
 #include <optional>
@@ -34,7 +37,8 @@ void machine_tests() {
         require(processor.id == loadbar::ProcessorId{0, number} && processor.mapped,
                 "Logical processor identity");
         require(processor.core == cores[number], "Cores in the order of their first CPU");
-        require(processor.efficiency_class == classes[number], "Core class from the PMU lists");
+        require(processor.efficiency_class == classes[number] && !processor.low_power,
+                "Core class from the PMU lists, and no low-power mark");
     }
     require(catalog.disks.size() == 1, "Only the physical disk; no loop device");
     const auto &disk = catalog.disks.front();
@@ -51,7 +55,22 @@ void machine_tests() {
             "The interface of the default route is preferred");
 }
 bool has_class(const loadbar::Processor &processor) {
-    return processor.efficiency_class.has_value();
+    return processor.efficiency_class.has_value() || processor.low_power;
+}
+// One letter for each processor: P for class 1, E for class 0, L for class 0 with the low-power
+// mark, and ? for each other value.
+std::string types(const std::vector<loadbar::Processor> &processors) {
+    std::string result;
+    for (const auto &processor : processors) {
+        if (processor.efficiency_class == 1U && !processor.low_power) {
+            result += 'P';
+        } else if (processor.efficiency_class == 0U) {
+            result += processor.low_power ? 'L' : 'E';
+        } else {
+            result += '?';
+        }
+    }
+    return result;
 }
 void processor_tests() {
     const Tree tree("discovery-processors");
@@ -60,7 +79,7 @@ void processor_tests() {
     tree.remove("sys/devices/cpu_atom");
     auto processors = os::discover_processors(tree.root());
     require(processors && std::ranges::none_of(*processors, has_class),
-            "No core class without the PMU lists");
+            "No core class and no mark without the PMU lists");
     // A list that cannot be read, a malformed list and a CPU in two lists fail the scan, so the
     // last complete topology stays.
     tree.write("sys/devices/cpu_core/cpus", "0-1\n");
@@ -99,14 +118,119 @@ void low_power_tests() {
     tree.write("sys/devices/cpu_atom/cpus", "2\n");
     tree.write("sys/devices/cpu_lowpower/cpus", "3\n");
     const auto processors = os::discover_processors(tree.root());
-    const auto class_of = [](const loadbar::Processor &processor) {
-        return processor.efficiency_class;
-    };
-    const std::vector<std::optional<unsigned>> classes{1U, 1U, 0U, 0U};
-    require(processors && std::ranges::equal(*processors, classes, {}, class_of),
-            "Each CPU has a class, and a low-power E-core has class 0");
+    require(processors && types(*processors) == "PPEL",
+            "A low-power E-core has the class of the E-cores and the mark, with no cache data");
+    // The cache rule reads only the CPUs of cpu_atom: a cpu_lowpower CPU with a cache of level 3
+    // gives no mark to a cpu_atom CPU with none.
+    tree.write("sys/devices/system/cpu/cpu2/cache/index0/level", "2\n");
+    tree.write("sys/devices/system/cpu/cpu3/cache/index0/level", "3\n");
+    const auto cached = os::discover_processors(tree.root());
+    require(cached && types(*cached) == "PPEL", "The cache rule reads only the cpu_atom CPUs");
     tree.write("sys/devices/cpu_lowpower/cpus", "2-3\n");
     require(!os::discover_processors(tree.root()), "A CPU in the atom and low-power lists");
+    // The two CPUs of core 0 have one class, but only one of them has the mark.
+    tree.write("sys/devices/cpu_core/cpus", "2-3\n");
+    tree.write("sys/devices/cpu_atom/cpus", "0\n");
+    tree.write("sys/devices/cpu_lowpower/cpus", "1\n");
+    require(!os::discover_processors(tree.root()), "One core with and without the mark");
+}
+// Meteor Lake: the low-power E-cores are in the cpu_atom list, and they have no cache of level 3.
+void cache_class_tests() {
+    const Tree tree("discovery-cache-classes");
+    loadbar::linux_test::write_machine(tree);
+    const std::string cpu = "sys/devices/system/cpu/";
+    tree.write(cpu + "online", "0-5\n");
+    tree.write(cpu + "cpu4/topology/core_cpus_list", "4\n");
+    tree.write(cpu + "cpu5/topology/core_cpus_list", "5\n");
+    tree.write("sys/devices/cpu_atom/cpus", "2-5\n");
+    // The caches of levels 1, 1 and 2, and of level 3 when `level3` is true.
+    const auto write_cache = [&](unsigned number, bool level3) {
+        const auto cache = std::format("{}cpu{}/cache/", cpu, number);
+        tree.remove(cache);
+        tree.write(cache + "index0/level", "1\n");
+        tree.write(cache + "index1/level", "1\n");
+        tree.write(cache + "index2/level", "2\n");
+        if (level3) {
+            tree.write(cache + "index3/level", "3\n");
+        }
+    };
+    const auto classes = [&] {
+        const auto processors = os::discover_processors(tree.root());
+        require(processors.has_value(), "Cache data gives no topology error");
+        return types(processors.value_or(std::vector<loadbar::Processor>{}));
+    };
+    const std::string marked = "PPEELL", plain = "PPEEEE";
+    for (unsigned number = 2; number <= 5; ++number) {
+        write_cache(number, number < 4);
+    }
+    require(classes() == marked, "A cpu_atom CPU with no level 3 cache gets the low-power mark "
+                                 "when another one has that cache");
+
+    // The model shows two groups: the large P tiles, then one row of small tiles with the E tiles
+    // at the start and the low-power tiles at the end.
+    const auto processors = os::discover_processors(tree.root());
+    require(processors.has_value(), "The topology with low-power marks");
+    // The tiles only, as in the model tests of the CPU width.
+    const auto layout = loadbar::make_layout(1400, 60, loadbar::Edge::top,
+                                             processors.value_or(std::vector<loadbar::Processor>{}),
+                                             1, loadbar::Settings{.always_show_readout = false}, 2);
+    std::array<float, 2> height{}, top{1e9F, 1e9F}, bottom{};
+    float efficient_end = 0, low_power_start = 1e9F;
+    for (const auto &core : layout.cores) {
+        const auto &processor = processors->at(core.processor);
+        const auto group = processor.efficiency_class.value_or(0);
+        height.at(group) = core.label.height;
+        top.at(group) = std::min(top.at(group), core.label.y);
+        bottom.at(group) = std::max(bottom.at(group), core.label.y + core.label.height);
+        if (group == 0 && processor.low_power) {
+            low_power_start = std::min(low_power_start, core.label.x);
+        } else if (group == 0) {
+            efficient_end = std::max(efficient_end, core.label.x + core.label.width);
+        }
+    }
+    require(layout.fits && layout.cores.size() == 6 && height[1] > height[0] &&
+                bottom[1] <= top[0] && top[0] + height[0] == bottom[0] &&
+                efficient_end < low_power_start,
+            "Two groups: the large tiles, then one row of E tiles and low-power tiles after them");
+
+    // Cache data that is not complete gives no low-power mark.
+    const std::string cache = cpu + "cpu5/cache/";
+    const std::array<void (*)(const Tree &, const std::string &), 4> incomplete{
+        [](const Tree &files, const std::string &folder) { files.remove(folder); },
+        [](const Tree &files, const std::string &folder) {
+            files.remove(folder);
+            files.write(folder + "uevent", "\n");
+        },
+        [](const Tree &files, const std::string &folder) {
+            files.remove(folder + "index2/level");
+            files.folder(folder + "index2/level");
+        },
+        [](const Tree &files, const std::string &folder) {
+            files.write(folder + "index2/level", "x\n");
+        }};
+    for (const auto change : incomplete) {
+        change(tree, cache);
+        require(classes() == plain, "Cache data that is not complete gives no mark");
+        write_cache(5, false);
+    }
+    // No cpu_atom CPU, or each one, with a level 3 cache: no change.
+    for (const bool level3 : {false, true}) {
+        for (unsigned number = 2; number <= 5; ++number) {
+            write_cache(number, level3);
+        }
+        require(classes() == plain, "Only a mix of cpu_atom CPUs with and without a level 3 "
+                                    "cache gives the mark");
+    }
+    // CPUs 4 and 5 are the two threads of one core.
+    tree.write(cpu + "cpu4/topology/core_cpus_list", "4-5\n");
+    tree.write(cpu + "cpu5/topology/core_cpus_list", "4-5\n");
+    for (unsigned number = 2; number <= 5; ++number) {
+        write_cache(number, number < 4);
+    }
+    require(classes() == marked, "Two threads of one core with no level 3 cache get the mark");
+    write_cache(5, true);
+    require(classes() == plain, "Cache data that differs between the threads of one core gives "
+                                "no mark");
 }
 // CPU 2 and CPU 3 both list the offline CPU 1, so their lists describe no core.
 void processor_overlap_tests() {
@@ -503,6 +627,7 @@ void run_linux_discovery_tests() {
     machine_tests();
     processor_tests();
     low_power_tests();
+    cache_class_tests();
     processor_overlap_tests();
     disk_tests();
     sequence_tests();

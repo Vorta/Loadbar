@@ -77,8 +77,9 @@ limitations. No MSBuild incremental-resource result is claimed.
 
 The Linux build compiles `src/model`, the Linux telemetry library (`src/platform/linux`,
 `src/telemetry/linux`), the settings file and the single-instance lock (`src/platform/linux`),
-the renderer (`src/ui/linux`), their tests and, on request, the read-only probe and the render
-tool. It was selected and tested on 2026-12-20 and 2026-12-21 from the installed distribution
+the renderer (`src/ui/linux`), the application `loadbar` (`src/app/linux`), their tests and, on
+request, the read-only probe and the render tool. It was selected and tested on 2026-12-20 and
+2026-12-21 from the installed distribution
 packages. The Linux targets are in `cmake/linux.cmake`. The telemetry links the system thread
 library (`Threads::Threads`).
 
@@ -108,6 +109,25 @@ FreeType (2.14.2). The renderer uses `resources/fonts/GeistMono.ttf` (SIL Open F
 `resources/fonts/OFL.txt`). Each build of an executable that uses the renderer copies both files
 into `fonts/` of the folder of that executable; it installs no font into the system.
 
+The application `loadbar` links GTK 3 and libX11 as the imported target `PkgConfig::LOADBAR_GTK`
+(`gtk+-3.0` and `gdk-x11-3.0` 3.22 or newer, and `x11`). GTK 3.22 added the newest functions that
+the code calls (`gdk_monitor_get_workarea`, `gdk_display_get_primary_monitor` and
+`gtk_menu_popup_at_pointer`). The part of the application that the tests also use links GIO of GLib
+as `PkgConfig::LOADBAR_GIO` (`gio-2.0`), which `libgtk-3-dev` also needs. Only these versions were
+tested:
+
+| Package | Tested version |
+| --- | --- |
+| `libgtk-3-dev` | 3.24.52-0ubuntu1 (GTK and GDK X11 3.24.52) |
+| `libx11-dev` | 2:1.8.13-1ubuntu0.1 (libX11 1.8.13) |
+
+`cmake --install` uses `GNUInstallDirs`. It copies `loadbar` to `bin/` and the font and
+`OFL.txt` to `share/loadbar/fonts/` of the prefix; it does not install the tests, the probe or the
+render tool. The program looks for the installed font in `share/loadbar/fonts/` of the parent
+folder of its own folder. The default folders `bin` and `share` give this relation, and so do, for
+example, `sbin` and `share`. Configure gives a warning when `CMAKE_INSTALL_BINDIR` and
+`CMAKE_INSTALL_DATADIR` do not give it; the installed program then uses the fallback font.
+
 The Linux build is native. Configure requires an x86-64 Linux host and target with no
 cross-compiling, GCC 15.2, and a compiler that reports 64-bit x86-64 code; it keeps the Ninja
 1.13.2 pin. These configure checks only give an early message, because they cannot see every
@@ -126,8 +146,10 @@ aggregate initializer omits a member that has no default member initializer. Suc
 value-initialized, so the code is correct; MSVC `/W4` has no such warning. Debug adds
 `_GLIBCXX_ASSERTIONS`.
 Release uses `-O2 -DNDEBUG` in place of CMake's `-O3`, to match `/O2`. Ubuntu's GCC also
-enables PIE and `_FORTIFY_SOURCE=3` at `-O2` by default; link-time hardening is not yet set
-explicitly because there is no Linux application binary.
+enables PIE and `_FORTIFY_SOURCE=3` at `-O2` by default. The build sets no link-time hardening
+flag. On 2026-12-21, `readelf` showed that the Release `loadbar` is a PIE with `BIND_NOW` and
+`GNU_RELRO` (full RELRO), a stack that is not executable, and the x86 properties IBT and SHSTK:
+these are the defaults of Ubuntu's GCC and linker.
 
 `wchar_t` has 32 bits on Linux. The settings limits count `std::wstring` elements, so they
 count UTF-16 code units on Windows and code points on Linux. Format-check and clang-tidy are

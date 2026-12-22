@@ -16,6 +16,7 @@ void readout_tests();
 void run_metric_upgrade_tests();
 void run_continuity_tests();
 void run_optimization_model_tests();
+void run_low_power_layout_tests();
 void run_optimization_app_tests();
 void telemetry_optimization_tests();
 void verify_resources(const wchar_t *path, const wchar_t *license);
@@ -204,6 +205,7 @@ int wmain(int argc, wchar_t **argv) {
         run_metric_upgrade_tests();
         run_continuity_tests();
         run_optimization_model_tests();
+        run_low_power_layout_tests();
         run_optimization_app_tests();
         telemetry_optimization_tests();
         discovery_tests();

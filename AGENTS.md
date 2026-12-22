@@ -45,9 +45,9 @@ user/session. A second launch must expose the existing instance or report it, no
 another region. Keep any IPC local, bounded, and validated; do not add a TCP listener.
 
 Linux with GNOME (Ubuntu) is a second, native platform built from this repository. GTK3,
-Cairo and Pango are approved for its bar, not for the Windows build. The other rules here
-describe the Windows build until a Linux section covers Linux. Linux work must not change
-Windows behavior.
+Cairo and Pango are approved for its bar, and GTK3 also for its Settings window, not for the
+Windows build. The other rules here describe the Windows build until a Linux section covers
+Linux. Linux work must not change Windows behavior.
 
 Reserve work area for ordinary maximized applications through a Shell AppBar. Cooperate
 with the taskbar/other AppBars and yield to fullscreen applications. Support the owner's
@@ -89,7 +89,7 @@ Centralize these defaults; do not promote them into additional user requirements
 | Controls | Notification-area menu for selection, placement, settings, and exit; no autohide by default. |
 | Startup | No launch-at-sign-in registration unless explicitly requested. |
 | Interaction | Always show readout is checked by default, including migrated settings. It reserves a two-line numeric column after each graphic and disables hover overlays; the Show info on hover checkbox is disabled while retaining its saved choice. With readouts unchecked, the original graphic layout and hover preference apply. Show info on hover, Show tooltips and Open Task Manager on click are checked by default. Show info on hover controls inline numbers; Show tooltips independently controls the bar popup. Settings readings and the tray tooltip remain available. Older settings migrate the tooltip choice from hover info. |
-| CPU shape | Display CPU usage always as squares is unchecked by default; checked mode retains P/E class sizes with 14/6-DIP square sides. |
+| CPU shape | Display CPU usage always as squares is checked by default, also for settings older than schema 10; checked mode retains P/E class sizes with 14/6-DIP square sides. |
 | Temperatures | Show temperatures is checked by default, including migrated settings. Unchecking hides temperature values/effects and pauses all temperature collection independently of hover/tooltips. |
 
 Never sum physical disks or silently select only one for display. Remember explicitly hidden disks
@@ -235,7 +235,9 @@ thread-per-core assumption or a single global affinity mask. [CPU topology][cpu]
 
 Show one solid tile per logical processor, independently colored by that processor's utilization;
 do not draw partial fill bars inside tiles. Order tiles by efficiency class on hybrid CPUs,
-then physical core and processor group/number, keeping siblings adjacent. Retain physical-core
+then physical core and processor group/number, keeping siblings adjacent. Within a class of a
+hybrid CPU, put processors with the low-power mark (`Processor::low_power`) after the others, in
+the last cells of the class rows; only the Linux telemetry sets the mark. Retain physical-core
 relationships in tooltips and accessible details. When mapping is unreliable, label logical
 processors honestly. Do not sum
 sibling percentages into physical-core capacity or silently substitute `% Processor

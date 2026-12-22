@@ -67,7 +67,8 @@ See the [release notes](docs/releases/1.4.0.md) for details and validation statu
    keeps running.
 
 Adjust thickness from **40–640 DIPs**, alignment, and sampling from **250–5,000 ms**.
-Enable **Display CPU usage always as squares** to use square CPU tiles on hybrid processors too.
+**Display CPU usage always as squares** is on by default, so hybrid processors also get square
+CPU tiles. Turn it off for the wider P/E rectangles.
 Loadbar increases thickness when needed to keep every widget readable. Settings is
 keyboard-accessible; use `Win+B` to reach the tray. Preferences are saved per user in
 `HKCU\Software\Loadbar`. Samples and session peaks are never saved. Loadbar does not
@@ -94,6 +95,53 @@ Start-Process .\out\build\windows-x64-release\Loadbar.exe
 See [testing](docs/testing.md) for Debug, ASan and analysis commands, or
 [CONTRIBUTING.md](CONTRIBUTING.md) to contribute. Metric sources and limitations are in
 [docs/metrics.md](docs/metrics.md).
+
+## Linux (unreleased)
+
+A first Linux build for GNOME on Ubuntu is in progress. It is not released.
+
+- **It has:** one bar on one edge of the primary monitor, with per-core CPU, RAM, disks,
+  network, and CPU and NVMe temperatures; hover readings and tooltips; a right-click menu with
+  **Settings / metric details…**, the edge (**Automatic edge**, **Left**, **Top**, **Right**,
+  **Bottom**), **Exit** and, after the sampling stops, **Retry monitoring**; the Settings window
+  of Windows with its readings list; a pause during a suspend.
+- **It does not have yet:** GPU readings, a tray icon, a choice of monitor, autostart, a package
+  or a high-contrast mode. A left click does nothing. In the Settings window, the **Monitor** and
+  **GPU** fields and **Open Task Manager on click** are disabled for these reasons.
+
+Build, test and install with the [tested Linux toolchain](docs/toolchain.md#linux-in-progress)
+(Ubuntu 26.04 packages). From the repository root:
+
+```sh
+sudo apt install build-essential cmake ninja-build pkgconf libgtk-3-dev libx11-dev \
+    libcairo2-dev libpango1.0-dev libfontconfig-dev
+cmake --preset linux-x64-release
+cmake --build --preset linux-x64-release
+ctest --preset linux-x64-release --output-on-failure
+cmake --install out/build/linux-x64-release --prefix ~/.local
+```
+
+Start `~/.local/bin/loadbar` (or `out/build/linux-x64-release/loadbar`) in the desktop session.
+It uses X11, also on a Wayland session through XWayland. A second start reports the running bar
+and exits. To stop it, choose **Exit** in the right-click menu or **Exit Loadbar** in the
+Settings window, or send `SIGTERM`.
+
+The first start writes the default settings (with the GPU hidden) to
+`~/.config/loadbar/settings`, or to `$XDG_CONFIG_HOME/loadbar/settings` when that variable is an
+absolute path. Loadbar reads the file only when it starts. The file has one line in the format of
+`encode_settings` (`src/model/settings.cpp`). **Apply** in the Settings window and an edge in the
+right-click menu write the settings of the running bar to the file, so a change of the file after
+the start is lost. If the bar cannot go on the new edge or with the new size, it keeps its old
+settings, a message says so, and the file does not change. If Loadbar cannot read the file when it
+starts, it uses the settings of a first start, prints the error and never changes the file: a
+change then holds until Loadbar stops.
+
+Limits of the first build: the bar on the top edge goes below the GNOME top bar only when the
+window manager reserves the top bar in the work area. The bar does not react to a fullscreen
+window or to the lock screen. It sees a change of the work area alone (for example a new panel)
+only at its next placement, for example after a change of the monitors, the scale or the text
+size. With `GDK_SCALE` set in a GNOME session, the text size of the bar counts the window scale a
+second time, as for other GTK 3 programs.
 
 Copyright © 2026 **Vorta**. Released under the [MIT license](LICENSE).
 Bundled [Geist Mono](docs/dependencies.md) is licensed under the SIL Open Font License.

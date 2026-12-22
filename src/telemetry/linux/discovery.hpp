@@ -49,8 +49,11 @@ struct Inventory {
 };
 // Online logical processors. Linux CPU n has the identity {group n / 64, number n % 64}. Cores
 // are numbered in the order of their first logical processor. The kernel's hybrid PMU lists
-// give the class: 1 for cpu_core (performance), 0 for cpu_atom and cpu_lowpower (efficient).
-// Without the lists no CPU has a class. Class lists that cannot be used fail the scan, as other
+// give the class: 1 for cpu_core (performance) and 0 for cpu_atom (efficient). The CPUs of
+// cpu_lowpower (low-power efficient) get 0 and the low_power mark. A cpu_atom CPU with no cache
+// of level 3 also gets the mark when another online cpu_atom CPU has one (the low-power E-cores
+// of Meteor Lake); cache data that is not complete changes no mark and is no error. Without the
+// lists no CPU has a class or a mark. Class lists that cannot be used fail the scan, as other
 // topology errors do.
 [[nodiscard]] Result<std::vector<Processor>> discover_processors(const Path &root);
 // Whole disks of the disk drivers, by their kernel names, that are not hidden and not empty. The

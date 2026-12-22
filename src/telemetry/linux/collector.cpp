@@ -44,7 +44,7 @@ Metric &gauge(Snapshot &snapshot, Gauge index) {
 bool same_topology(std::span<const Processor> left, std::span<const Processor> right) {
     return std::ranges::equal(left, right, [](const Processor &a, const Processor &b) {
         return a.id == b.id && a.core == b.core && a.mapped == b.mapped &&
-               a.efficiency_class == b.efficiency_class;
+               a.efficiency_class == b.efficiency_class && a.low_power == b.low_power;
     });
 }
 void retain_inventory(std::vector<Device> &devices, std::vector<Device> &previous,

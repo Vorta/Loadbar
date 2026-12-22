@@ -77,6 +77,8 @@ malformed/truncated/empty topology buffers are errors, not evidence of zero proc
 
 Presentation additionally groups cores using the topology API's EfficiencyClass. The highest
 class is the performance group; lower classes retain their class identities in details.
+The Windows telemetry sets no low-power mark (`Processor::low_power`), so the order and the rows
+of the Windows tiles do not change.
 Each logical processor has its own solid tile, colored by its own displayed utilization.
 Each thread uses its retained observation or initial warm-up zero independently; a never-valid
 unavailable/error thread affects only its own tile. Tooltips identify the physical core and
@@ -508,12 +510,23 @@ interface only.
   equal or have no CPU in common, also no offline CPU. Other lists and an empty `online` list
   fail the topology scan, and the last complete topology stays.
   The hybrid PMU lists give the class: `/sys/devices/cpu_core/cpus` is class 1 (P), and
-  `/sys/devices/cpu_atom/cpus` and `/sys/devices/cpu_lowpower/cpus` are class 0 (E). The
-  low-power E-cores of Meteor Lake are in the `cpu_atom` list. Linux 6.13 and later put the
-  low-power E-cores of Arrow Lake-H in the `cpu_lowpower` list. Thus both show as E. Without the
-  lists, no CPU has a class and the CPU shows as uniform. A list that cannot be read, a malformed
-  list, a CPU in two lists and two classes in one core fail the topology scan, and the last
-  complete topology stays.
+  `/sys/devices/cpu_atom/cpus` and `/sys/devices/cpu_lowpower/cpus` are class 0 (E). The CPUs of
+  `cpu_lowpower` also get the low-power mark (`Processor::low_power`). Linux 6.13 and later put
+  the low-power E-cores of Arrow Lake-H in the `cpu_lowpower` list. The low-power E-cores of
+  Meteor Lake are in the `cpu_atom` list, but they have no cache of level 3
+  (`cpuN/cache/index*/level`), which the other E-cores share with the P-cores. So when some online
+  `cpu_atom` CPUs have a cache of level 3 and some have none, the CPUs with none get the mark, and
+  their class does not change. When the cache data of an online `cpu_atom` CPU is not complete (no
+  `cache` folder, no `index*` entry, or a `level` that cannot be read or is not a number), no mark
+  changes, and this is no error. Cache data that differs between the CPUs of one core counts as
+  data that is not complete. The bar shows two groups: large tiles for class 1, then small tiles
+  for class 0. In the rows of the small tiles, the E tiles start at the start of the row and the
+  low-power tiles end at the end of the last row, with the free cells between them. With no free
+  cell, the low-power tiles follow the E tiles. The mark adds no row, so the bar is as thick as
+  with no mark. The P and E summaries count the low-power E-cores as E, and the tooltip shows the
+  class number. Without the lists, no CPU has a class or a mark, and the CPU shows as uniform. A
+  list that cannot be read, a malformed list, a CPU in two lists, and two classes or two marks in
+  one core fail the topology scan, and the last complete topology stays.
 - **RAM.** `MemTotal` and `MemAvailable` of `/proc/meminfo`. Used memory is total minus
   available, as in `free`.
 - **Disks.** The devices in `/sys/block` whose name is in a shown class (table below), that are
@@ -605,24 +618,23 @@ interface only.
   cannot keep that name as an identity.
 - **Automatic interface.** The automatic choice is the hardware interface that is up and has the
   lowest-metric IPv4 default route in `/proc/net/route` (main table). Equal lowest metrics are
-  ambiguous, as on Windows. `/proc/net/route` shows only the first next hop of a multipath
-  route. Thus the automatic choice sees one interface for a multipath default route. It can take
-  that interface although the route has more, and it can take a route with a higher metric when
-  that interface is not up. For such a host, select the interface in Settings (a limit of the
-  first build). IPv6 routes are not used, because `/proc/net/ipv6_route` lists all routing
-  tables and does not show the table. Thus a host with only an IPv6 default route has no
-  automatic choice; the user selects the interface in Settings. The header and each record of
-  `/proc/net/route` must have the 11 columns of the kernel with valid numbers, else the route read
-  fails. The destination, the gateway and the mask have exactly eight hexadecimal digits
-  (`%08X`), and the flags have four (`%04X`), as the kernel writes them. The metric is an unsigned
-  32-bit number. Linux before 6.14 writes it with `%d`, so a metric above 2147483647 is negative;
-  Linux 6.14 and later write it with `%u`. Both forms are read as the unsigned value. If the bound
-  automatic choice goes down, or another interface becomes the choice, the sample that finds the
-  change asks for a scan and shows no rate of the old binding. Each sample finds the automatic
-  choice one time, before its counter read. A link that goes down between these two reads shows
-  as disconnected ("Interface is disconnected") in that sample, and the next sample asks for the
-  scan (a limit of the first build). A selected interface that goes down stays bound and shows as
-  disconnected; route changes do not affect it.
+  ambiguous, as on Windows. `/proc/net/route` shows only the first next hop of a multipath route.
+  Thus the automatic choice sees one interface for a multipath default route. It can take that
+  interface although the route has more, and it can take a route with a higher metric when that
+  interface is not up. For such a host, select the interface in the Settings window. IPv6 routes are
+  not used, because `/proc/net/ipv6_route` lists all routing tables and does not show the table.
+  Thus a host with only an IPv6 default route has no automatic choice; the user selects the
+  interface in the Settings window. The header and each record of `/proc/net/route` must have the 11
+  columns of the kernel with valid numbers, else the route read fails. The destination, the gateway
+  and the mask have exactly eight hexadecimal digits (`%08X`), and the flags have four (`%04X`), as
+  the kernel writes them. The metric is an unsigned 32-bit number. Linux before 6.14 writes it with
+  `%d`, so a metric above 2147483647 is negative; Linux 6.14 and later write it with `%u`. Both
+  forms are read as the unsigned value. If the bound automatic choice goes down, or another
+  interface becomes the choice, the sample that finds the change asks for a scan and shows no rate
+  of the old binding. Each sample finds the automatic choice one time, before its counter read. A
+  link that goes down between these two reads shows as disconnected ("Interface is disconnected") in
+  that sample, and the next sample asks for the scan (a limit of the first build). A selected
+  interface that goes down stays bound and shows as disconnected; route changes do not affect it.
 - **Temperature sources.** CPU: the hwmon `coretemp` inputs with the exact label "Package id " and a
   decimal number, the hottest when there are several. NVMe disk: the hwmon `nvme` input with the
   exact label "Composite" under the controller. A label that begins with the text of its source
@@ -666,7 +678,7 @@ interface only.
 - **Device limits (limit of the first Linux build).** The Linux build reads no `temp*_max` and no
   `temp*_crit`. Thus the temperature details have no device warning and no device critical value.
 - **GPU.** Not collected in the Linux build. The GPU gauges are unavailable, with a reason when
-  they are shown.
+  they are shown, also during and after a suspend.
 - **Display continuity.** The Linux worker gives each sample that it delivers to the shared
   `DisplayContinuity`, at the same place as the Windows worker (see "Display continuity" above).
   Thus a reading that is in the sample and has no new value keeps its last valid value on the bar

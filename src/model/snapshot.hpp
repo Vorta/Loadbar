@@ -23,6 +23,10 @@ struct Processor {
     bool mapped{};
     Metric utilization;
     std::optional<unsigned> efficiency_class;
+    // A low-power processor of its efficiency class (the Linux telemetry sets this mark for the
+    // low-power E-cores). In a hybrid CPU, the layout puts the marked processors of a class at
+    // the end of the rows of that class. The Windows telemetry sets no mark.
+    bool low_power{};
 };
 enum class DeviceKind : std::uint8_t { disk, gpu, network };
 struct Device {

@@ -214,6 +214,15 @@ void processor_change_tests() {
                 !machine.collector.rescan_wanted(),
             "A scan removes an unmapped CPU, and the others keep their baselines");
 }
+// The worker sends a new catalog when only the low-power mark of a processor changes.
+void catalog_mark_tests() {
+    loadbar::Catalog before;
+    before.processors.push_back({{0, 0}, 0, true, {}, 0U});
+    auto after = before;
+    require(os::same_catalog(before, after), "Equal catalogs");
+    after.processors.front().low_power = true;
+    require(!os::same_catalog(before, after), "A new low-power mark gives a new catalog");
+}
 // A settings change during a failed disk scan. The baseline from before it does not come back.
 void disk_failure_tests() {
     Machine machine("collector-disk-failure");
@@ -939,6 +948,7 @@ void run_linux_collector_tests() {
     cpu_counter_tests();
     failure_tests();
     processor_change_tests();
+    catalog_mark_tests();
     processor_scan_tests();
     disk_change_tests();
     network_choice_tests();

@@ -9,8 +9,9 @@
 #include <stdexcept>
 
 namespace {
+// The rectangle grid of the CPU. A test of the squares sets cpu_squares itself.
 loadbar::Settings graphics_only() {
-    return {.always_show_readout = false};
+    return {.cpu_squares = false, .always_show_readout = false};
 }
 void require(bool value, const char *message) {
     if (!value) {
@@ -287,6 +288,29 @@ void temperature_visibility_layout_tests() {
                     metric_tooltip(hidden, core.x + 1, core.y + 1, snapshot, disabled, {})
                             .find(L"Temperature:") == std::wstring::npos,
                 "CPU tile tooltips honor the temperature preference independently of readings");
+    }
+}
+// Between two blocks, the tooltip has no name of a device.
+void empty_space_tooltip_tests() {
+    using namespace loadbar;
+    Snapshot snapshot;
+    snapshot.processors.push_back({{0, 0}, 0, true, {}, 0});
+    snapshot.disks = {{L"disk", L"Fixture disk"}};
+    snapshot.gpu_label = L"Fixture GPU";
+    snapshot.network_label = L"Fixture network";
+    const auto settings = graphics_only();
+    const auto layout = make_snapshot_layout(1400, 60, Edge::top, snapshot, 1, settings);
+    require(layout.fits && layout.blocks.size() == 5 && settings.gpu_visible &&
+                settings.network_visible && disk_visible(L"disk", settings),
+            "The CPU, the RAM, the GPU, the disk and the network show");
+    for (std::size_t index = 1; index < layout.blocks.size(); ++index) {
+        const auto &left = layout.blocks[index - 1].bounds;
+        const auto &right = layout.blocks[index].bounds;
+        const float end = left.x + left.width;
+        require(end < right.x, "Two blocks have a space between them");
+        require(metric_tooltip(layout, (end + right.x) / 2, left.y + left.height / 2, snapshot,
+                               settings, {}) == L"Right-click for Settings and Exit",
+                "The tooltip on no block is only the line about the menu");
     }
 }
 void content_width_tests() {
@@ -688,6 +712,7 @@ void run_design_tests() {
     }
 
     scaling_tests();
+    empty_space_tooltip_tests();
     content_width_tests();
     temperature_reference_layout_tests();
     temperature_visibility_layout_tests();
@@ -775,7 +800,7 @@ void run_design_tests() {
             }
         }
     }
-    Settings settings{.always_show_readout = false};
+    Settings settings{.cpu_squares = false, .always_show_readout = false};
     auto wide = make_layout(1920, 40, loadbar::Edge::top, s.processors, 1, settings, 2);
     require(wide.fits && near(wide.blocks[0].graphic.width, 190) &&
                 wide.blocks[1].graphic.width > 240,

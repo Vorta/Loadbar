@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <format>
 #include <map>
+#include <optional>
+#include <span>
 #include <system_error>
 #include <utility>
 
@@ -18,6 +20,13 @@ namespace loadbar::linux_os {
 namespace {
 constexpr std::size_t kMaximumEntries = 4096;
 constexpr std::size_t kMaximumDisks = 1024;
+// The classes of the hybrid PMU lists, as in the first build. The model shows the higher class as
+// P and the lower class as E. The low-power E-cores have the class of the other E-cores and the
+// low_power mark, so the bar keeps two CPU groups.
+constexpr unsigned kCoreClass = 1;
+constexpr unsigned kAtomClass = 0;
+// cacheinfo::level is an unsigned int (include/linux/cacheinfo.h).
+constexpr Range kCacheLevel{0, std::numeric_limits<std::uint32_t>::max()};
 std::size_t digits_end(std::string_view text) noexcept {
     std::size_t end = 0;
     while (end < text.size() && text[end] >= '0' && text[end] <= '9') {
@@ -80,15 +89,23 @@ Result<RouteMetrics> read_routes(const Path &path) {
     }
     return metrics;
 }
+// The class and the low-power mark of a core type.
+struct CoreType {
+    unsigned efficiency{};
+    bool low_power{};
+};
 // The kernel's hybrid PMUs list the CPUs of each core type. Linux 6.13 and later put the
-// low-power E-cores of Arrow Lake-H in a third list, cpu_lowpower. Without the lists there is no
-// class, and the model shows a uniform CPU. A list that cannot be read or is malformed, and a CPU
-// in two lists, fail the topology scan.
-Result<std::map<unsigned, unsigned>> core_classes(const Path &root) {
-    constexpr std::array<std::pair<const char *, unsigned>, 3> lists{
-        {{"cpu_core", 1U}, {"cpu_atom", 0U}, {"cpu_lowpower", 0U}}};
-    std::map<unsigned, unsigned> result;
-    for (const auto &[name, efficiency] : lists) {
+// low-power E-cores of Arrow Lake-H in a third list, cpu_lowpower. Its CPUs get the class of
+// cpu_atom and the low-power mark. Without the lists there is no class, and the model shows a
+// uniform CPU. A list that cannot be read or is malformed, and a CPU in two lists, fail the
+// topology scan.
+Result<std::map<unsigned, CoreType>> core_classes(const Path &root) {
+    constexpr std::array<std::pair<const char *, CoreType>, 3> lists{
+        {{"cpu_core", {kCoreClass}},
+         {"cpu_atom", {kAtomClass}},
+         {"cpu_lowpower", {kAtomClass, true}}}};
+    std::map<unsigned, CoreType> result;
+    for (const auto &[name, type] : lists) {
         const auto cpus = read_cpu_list(root / "sys/devices" / name / "cpus");
         if (!cpus && cpus.error().code == ENOENT) {
             continue;
@@ -97,12 +114,78 @@ Result<std::map<unsigned, unsigned>> core_classes(const Path &root) {
             return std::unexpected(cpus.error());
         }
         for (const auto cpu : *cpus) {
-            if (!result.try_emplace(cpu, efficiency).second) {
+            if (!result.try_emplace(cpu, type).second) {
                 return std::unexpected(Error{L"CPU core types: a CPU has two core types", 0});
             }
         }
     }
     return result;
+}
+// True when the CPU has a cache of level 3 (cache/index*/level), false when it has none. Empty
+// when the cache data is not complete: no cache folder or no index entry, or a level that cannot
+// be read or is not a number.
+std::optional<bool> level3_cache(const Path &cpu) {
+    const auto cache = cpu / "cache";
+    const auto names = list_directory(cache, kMaximumEntries);
+    if (!names) {
+        return std::nullopt;
+    }
+    bool indexed = false;
+    bool level3 = false;
+    for (const auto &name : *names) {
+        if (!name.starts_with("index")) {
+            continue;
+        }
+        indexed = true;
+        const auto text = read_attribute(cache / name / "level");
+        const auto level = text ? parse_number(*text, kCacheLevel) : std::nullopt;
+        if (!level) {
+            return std::nullopt;
+        }
+        level3 = level3 || *level == 3;
+    }
+    if (!indexed) {
+        return std::nullopt;
+    }
+    return level3;
+}
+// The low-power E-cores of Meteor Lake are in the cpu_atom list. They have no cache of level 3,
+// which the other E-cores share with the P-cores. When some online cpu_atom CPUs have that cache
+// and some have none, the CPUs with none get the low-power mark, as the CPUs of cpu_lowpower. Their
+// class does not change. When the cache data of an online cpu_atom CPU is not complete, no mark
+// changes: the cache data is optional and gives no error. The threads of one core share its
+// caches, so cache data that differs between them is not complete either. `numbers` has the CPU
+// number of each processor, and `core` of each processor is the first CPU of its core list.
+void low_power_marks(const Path &cpu_root, std::span<const unsigned> numbers,
+                     std::vector<Processor> &processors) {
+    std::vector<std::pair<std::size_t, bool>> atoms;
+    for (std::size_t index = 0; index < processors.size(); ++index) {
+        if (processors[index].efficiency_class != kAtomClass || processors[index].low_power) {
+            continue;
+        }
+        const auto level3 = level3_cache(cpu_root / std::format("cpu{}", numbers[index]));
+        if (!level3) {
+            return;
+        }
+        atoms.emplace_back(index, *level3);
+    }
+    std::map<unsigned, bool> core_level3;
+    for (const auto &[index, level3] : atoms) {
+        const auto [entry, added] = core_level3.try_emplace(processors[index].core, level3);
+        if (!added && entry->second != level3) {
+            return;
+        }
+    }
+    // With no level 3 cache on a cpu_atom CPU, the cache data gives no mark. When each one has
+    // that cache, the loop changes nothing.
+    if (std::ranges::none_of(atoms, [](const auto &atom) { return atom.second; })) {
+        return;
+    }
+    for (const auto &[index, level3] : atoms) {
+        if (!level3) {
+            processors[index].low_power = true;
+        }
+    }
 }
 // The whole disks of the disk drivers: "sd" (SCSI, SATA and USB disks), "vd" (virtio) and "xvd"
 // (Xen) with letters, "nvme<subsystem>n<namespace>" and "mmcblk<card>". Other names are virtual
@@ -361,14 +444,16 @@ Result<std::vector<Processor>> discover_processors(const Path &root) {
         if (!std::ranges::binary_search(*siblings, number)) {
             return std::unexpected(Error{L"CPU topology of " + wide(path.native()), 0});
         }
-        const auto efficiency = classes->find(number);
+        const auto type = classes->find(number);
         Processor processor{{number / 64, number % 64}, siblings->front(), true, {}, {}};
-        if (efficiency != classes->end()) {
-            processor.efficiency_class = efficiency->second;
+        if (type != classes->end()) {
+            processor.efficiency_class = type->second.efficiency;
+            processor.low_power = type->second.low_power;
         }
         processors.push_back(std::move(processor));
         cores.emplace(number, std::move(*siblings));
     }
+    low_power_marks(cpu_root, *online, processors);
     // The lists of two online CPUs are equal or have no CPU in common, also no offline CPU.
     // Other lists describe no core, for example when the topology changes between two reads.
     std::map<unsigned, const std::vector<unsigned> *> owners;
@@ -382,12 +467,13 @@ Result<std::vector<Processor>> discover_processors(const Path &root) {
             }
         }
     }
-    // The CPUs of one core have one class. Else the PMU lists are not reliable, as when they
-    // overlap, and the topology scan fails.
-    std::map<unsigned, std::optional<unsigned>> core_class;
+    // The CPUs of one core have one class and one mark. Else the PMU lists are not reliable, as
+    // when they overlap, and the topology scan fails.
+    std::map<unsigned, std::pair<std::optional<unsigned>, bool>> core_type;
     for (const auto &processor : processors) {
-        const auto entry = core_class.try_emplace(processor.core, processor.efficiency_class);
-        if (entry.first->second != processor.efficiency_class) {
+        const std::pair type{processor.efficiency_class, processor.low_power};
+        const auto entry = core_type.try_emplace(processor.core, type);
+        if (entry.first->second != type) {
             return std::unexpected(Error{L"CPU core types: one core has two core types", 0});
         }
     }
