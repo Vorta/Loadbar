@@ -23,28 +23,32 @@ product constraints below as fixed unless the user explicitly changes them.
   Update instructions only when a project decision changes.
 - Before handing off, inspect the diff and run relevant available checks. Report changes,
   exact commands and results, unrun checks with reasons, and remaining risks. Mark
-  hardware/Windows behavior pending when it was not exercised; mock output is not proof.
+  hardware and desktop behavior pending when it was not exercised. Keep evidence separate
+  for Windows, Linux on a real desktop, and headless or WSL runs.
 
 ## Project identity and product constraints
 
 | Identifier | Required value |
 | --- | --- |
 | Product name and CMake project | `Loadbar` |
-| Executable | `Loadbar.exe` |
+| Executable | Windows `Loadbar.exe`, Linux `loadbar` |
 | Application target and C++ namespace | `loadbar` |
-| Per-user settings | `HKCU\Software\Loadbar` |
-| Application-owned window/IPC identifier prefix | `Loadbar.` |
+| Windows per-user settings | `HKCU\Software\Loadbar` |
+| Windows application-owned window/IPC identifier prefix | `Loadbar.` |
+| Linux per-user settings | `$XDG_CONFIG_HOME/loadbar/settings` with fallback to `$HOME/.config/loadbar/settings` |
+| Linux single-instance lock | `$XDG_RUNTIME_DIR/loadbar.lock` |
 
 Use these identifiers for new code and resources. Preserve compatibility with existing
 persisted identifiers through an explicit migration rather than a silent rename. Do not
 invent a publisher, copyright holder, license, or release version.
 
-Build a native C++ Windows 11 x64 application with exactly one monitoring bar on one
-user-selected monitor. Use one application process and enforce one instance per
+Build native C++ applications for Windows 11 x64 and Linux x86-64. Keep platform APIs in
+their own targets. Test shared model, settings, layout and build changes on both platforms.
+Use exactly one monitoring bar and one application process and enforce one instance per
 user/session. A second launch must expose the existing instance or report it, not reserve
 another region. Keep any IPC local, bounded, and validated; do not add a TCP listener.
 
-Reserve work area for ordinary maximized applications through a Shell AppBar. Cooperate
+On Windows, reserve work area on the user-selected monitor through a Shell AppBar. Cooperate
 with the taskbar/other AppBars and yield to fullscreen applications. Support the owner's
 three-monitor arrangement, including two portrait displays, without hard-coded geometry.
 
@@ -53,14 +57,14 @@ three-monitor arrangement, including two portrait displays, without hard-coded g
 | CPU | Per-core utilization with logical-processor detail; no aggregate-only replacement. |
 | RAM | Physical-memory percentage used, plus used/total GB on hover. |
 | Disk | Active time plus separate current read/write throughput; IOPS is an allowed alternative. |
-| GPU | Separate 3D utilization, video-decode utilization, and GPU-memory percentage used. |
+| GPU (Windows) | Separate 3D utilization, video-decode utilization, and GPU-memory percentage used. |
 | Network | Separate current upload and download rates. |
 
 Make the interface information-dense and visualization-first. Show current readings only;
 retain previous samples only as needed for rate calculation and last-valid display continuity,
 plus one session peak per device/rate direction. Do not add history graphs, timelines, metric logging, or a database.
 
-Distribute one executable requiring no companion files, runtime installer, service,
+On Windows, distribute one executable requiring no companion files, runtime installer, service,
 elevation, or application DLLs. Windows-provided components and installed hardware drivers
 are allowed. Exclude self-extracting runtime bundles and dependencies on Qt, MFC/ATL,
 Electron, WebView2, .NET, WinUI/Windows App SDK, or another UI framework without approval.
@@ -68,6 +72,31 @@ Electron, WebView2, .NET, WinUI/Windows App SDK, or another UI framework without
 Do not add multiple bars, remote monitoring, accounts, telemetry transmission, automatic
 updates, an installer, alerts, temperature/power/fan sensors, hardware controls, or
 benchmark/speed-test features unless requested.
+
+## Linux platform
+
+The shared model, visual conventions, bounded execution, privacy and C++ safety rules
+apply on both platforms. Win32 APIs, MSVC flags and Windows-specific controls, providers
+and packaging apply only to Windows. Keep platform-specific dependencies isolated.
+
+- Target Ubuntu 26.04 x86-64 with GNOME. Use GTK 3, GDK X11, Xlib, Cairo, Pango and
+  fontconfig from the distribution. Use X11 or XWayland. Place a single dock on the
+  primary monitor and request a partial strut only where it can be reserved safely.
+  Keep Settings and Exit accessible through right-click. Document desktop limitations.
+- Use procfs and sysfs for logical CPU, physical memory, disk and network readings.
+  Read CPU and NVMe temperatures from compatible hwmon sources. GPU is hidden by default.
+  GPU readings, RAM temperature, monitor selection, tray, Task Manager and high contrast
+  are outside this Linux version's scope. Keep unavailable controls disabled and explain why.
+- Use a private, versioned UTF-8 settings file and atomic replacement. Preserve unreadable
+  settings. Hold the lock for the process lifetime. Deliver samples via the bounded mailbox
+  and eventfd, pause on suspend and re-prime on resume.
+- Build natively with GCC 15.2, CMake 4.2 or newer and Ninja 1.13.2. Run configure, build
+  and CTest with both `linux-x64-debug` and `linux-x64-release`. Keep GCC warnings fatal.
+  Use the Linux sanitizer procedure in [testing](docs/testing.md) for memory checks.
+- Package the Release install tree as a tar.gz containing `bin/loadbar`, the application
+  font, its OFL notice and the MIT license. Verify executable permissions, contents and
+  runtime library resolution after extraction. Check GNOME placement, interaction, suspend
+  and cleanup separately from headless tests.
 
 ## Configurable defaults
 
@@ -81,10 +110,10 @@ Centralize these defaults; do not promote them into additional user requirements
 | Devices | All discovered physical disks as separate widgets, one selected hardware GPU and network interface; per-drive checkboxes and GPU/Network Hide allow explicit exclusions, visible by default. Identify visible devices in hover tooltips and Settings; numeric readouts follow the interaction policy below. |
 | Disk mode | Active time with smaller read/write throughput bars. Keep IOPS feasible without implementing it speculatively. |
 | Rate units | Always-visible readouts use compact binary B/K/M/G/T/P/E, with rates implying bytes per second. Hover/Settings use B/s, KiB/s, MiB/s, GiB/s. Popup tooltips use one-decimal MB/GB (MB/s or GB/s for rates), explicitly Windows-style binary units; tiny positive values below 0.1 MB use <0.1, while zero stays zero. |
-| Controls | Notification-area menu for selection, placement, settings, and exit; no autohide by default. |
+| Controls | Right-click the bar on either platform. Windows also has a notification-area menu for selection, placement, settings and exit. No autohide by default. |
 | Startup | No launch-at-sign-in registration unless explicitly requested. |
 | Interaction | Always show readout is checked by default, including migrated settings. It reserves a two-line numeric column after each graphic and disables hover overlays; the Show info on hover checkbox is disabled while retaining its saved choice. With readouts unchecked, the original graphic layout and hover preference apply. Show info on hover, Show tooltips and Open Task Manager on click are checked by default. Show info on hover controls inline numbers; Show tooltips independently controls the bar popup. Settings readings and the tray tooltip remain available. Older settings migrate the tooltip choice from hover info. |
-| CPU shape | Display CPU usage always as squares is unchecked by default; checked mode retains P/E class sizes with 14/6-DIP square sides. |
+| CPU shape | Display CPU usage always as squares is checked by default, including settings older than schema 10. Preserve saved choices from schema 10 onward. Checked mode retains P/E class sizes with 14/6-DIP square sides. |
 | Temperatures | Show temperatures is checked by default, including migrated settings. Unchecking hides temperature values/effects and pauses all temperature collection independently of hover/tooltips. |
 
 Never sum physical disks or silently select only one for display. Remember explicitly hidden disks
@@ -99,7 +128,7 @@ explicit edge choice through rotation; only automatic placement may follow orien
 Fall back to embedded defaults on malformed/missing settings. Save committed changes,
 not samples. Remain usable after write failure; require no writable executable directory.
 
-## Toolchain and build
+## Windows toolchain and build
 
 The user reports Visual Studio 2026 **18.10.3** and accepts build-tool upgrades. At
 bootstrap, select the latest stable compatible MSVC x64 tools, Windows SDK, and CMake;
@@ -147,7 +176,7 @@ record its necessity, exact version/commit, integrity, license obligations, and 
 Pin explicit build-time downloads; never fetch dependencies at application runtime.
 Keep development-only tooling out of the release artifact.
 
-## AppBar and display behavior
+## Windows AppBar and display behavior
 
 Implement an owned, idempotent registration lifecycle using `SHAppBarMessage`. [AppBars][appbar]
 
@@ -230,7 +259,9 @@ thread-per-core assumption or a single global affinity mask. [CPU topology][cpu]
 
 Show one solid tile per logical processor, independently colored by that processor's utilization;
 do not draw partial fill bars inside tiles. Order tiles by efficiency class on hybrid CPUs,
-then physical core and processor group/number, keeping siblings adjacent. Retain physical-core
+then physical core and processor group/number, keeping siblings adjacent. Within a class of a
+hybrid CPU, put processors with the low-power mark (`Processor::low_power`) after the others, in
+the last cells of the class rows; only the Linux telemetry sets the mark. Retain physical-core
 relationships in tooltips and accessible details. When mapping is unreliable, label logical
 processors honestly. Do not sum
 sibling percentages into physical-core capacity or silently substitute `% Processor
@@ -512,6 +543,10 @@ where available; never present Debug, instrumented, debugger-attached, or fake-p
 measurements as production overhead. Profile before optimizing.
 
 ### Release gate
+
+Use the same confirmed project version and source revision for both platforms. Publish
+checksums for all binary downloads. The following gates apply to Windows in addition to
+the Linux checks above for a joint release.
 
 Inspect imports with `dumpbin /dependents` and audit delayed/dynamic loads. Test
 `Loadbar.exe` alone under a standard user on a clean Windows 11 system without developer

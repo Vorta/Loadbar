@@ -1,5 +1,732 @@
 # Testing and verification
 
+## 1.5.0 cross-platform release checks
+
+On 2026-12-23 the Windows suites passed on Windows 11 build 26300.10253 and the Linux
+suites passed on Ubuntu 26.04.1 x86-64 in WSL 2. Times are CTest wall time in seconds.
+They do not measure application performance.
+
+| Build | Suites passed | Seconds |
+| --- | --- | ---: |
+| Windows Debug | 4/4 | 15.17 |
+| Windows Release during packaging | 4/4 | 8.06 |
+| Windows RelWithDebInfo | 4/4 | 6.64 |
+| Windows AddressSanitizer | 4/4 | 30.19 |
+| Linux Debug | 3/3 | 8.55 |
+| Linux Release | 3/3 | 6.19 |
+| Linux ASan and UBSan | 3/3 | 19.01 |
+
+The Windows runs exercised hidden native controls and offscreen Direct2D. New assertions
+read the initial checkbox state before changing it, preserve a saved schema 10 rectangle
+choice, and verify default square hit targets on all four edges. All 254 Release PNGs
+matched the pre-PR fixture hashes. The shared tests cover unmarked and low-power CPUs
+and empty-space tooltips. Linux checks also verify the procfs tooltip and instructions
+for enabled Settings controls. Host-specific preset lists were checked on both systems.
+
+```powershell
+. ./scripts/enter-dev-shell.ps1
+cmake --list-presets=all
+foreach ($preset in 'windows-x64-debug','windows-x64-release','windows-x64-relwithdebinfo','windows-x64-asan') {
+    cmake --preset $preset
+    cmake --build --preset $preset --parallel 8
+    ctest --preset $preset --output-on-failure --no-tests=error
+}
+cmake --build --preset windows-x64-debug --target format-check
+cmake --build --preset windows-x64-debug --target tidy
+cmake --build --preset windows-x64-debug --target analyze
+pwsh -NoProfile -File scripts/check-manifest-incremental.ps1 -Resource Manifest
+pwsh -NoProfile -File scripts/check-manifest-incremental.ps1 -Resource License
+pwsh -NoProfile -File scripts/check-package-rollback.ps1
+```
+
+LLVM 23.1.7 format-check passed for 142 files. Clang-tidy flagged the initial CPU source
+enum size. After switching to an explicit byte, the full tidy rerun and MSVC analysis passed.
+The incremental checks passed for the manifest and MIT notice, as did rollback. The
+developer shell initially failed with a long inherited PATH. To reproduce the regression
+check, run the following in a fresh PowerShell process. The developer shell must initialize,
+retain the extra path and find the pinned formatter.
+
+```powershell
+$env:Path += (';C:\LoadbarLongPathFixture' * 70)
+. ./scripts/enter-dev-shell.ps1
+if ($env:Path -notlike '*LoadbarLongPathFixture*') { throw 'Missing inherited tools' }
+cmake --version
+ninja --version
+clang-format --version
+cmake --build --preset windows-x64-debug --target format-check
+```
+
+In WSL, CMake, Ninja and development packages were downloaded with `apt-get download`
+and unpacked with `dpkg-deb -x` into a user directory. The environment and pkg-config
+prefixes pointed at that directory for compilation. No system packages were installed.
+The source inputs were compared with an archive of the reviewed Git tree.
+
+```sh
+cmake --list-presets=all
+for p in linux-x64-debug linux-x64-release; do
+    cmake --preset "$p" -DCMAKE_SKIP_RPATH=ON
+    cmake --build --preset "$p" -j 8
+    ctest --preset "$p" --output-on-failure --no-tests=error
+done
+cmake --preset linux-x64-debug -B out/build/linux-sanitize-probe -DCMAKE_SKIP_RPATH=ON "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+cmake --build out/build/linux-sanitize-probe -j 6
+LSAN_OPTIONS=suppressions=$PWD/tests/linux/lsan.supp ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
+```
+
+The only Linux suppression covers the previously isolated fontconfig `FcInit` leak.
+Neither desktop bar was launched for this release. The PR reports earlier GNOME preview
+use on one monitor. Interactive AppBar and GNOME behavior, physical sensors and counters,
+multiple displays, real suspend/resume, the controlled performance and lifetime runs, and
+clean-machine execution remain pending for the packages. See [packaging](packaging.md).
+
+## Linux model build
+
+On 2026-12-20, on Ubuntu 26.04.1 with GCC 15.2.0, CMake 4.2.3 and Ninja 1.13.2, both Linux presets
+configured, built warning-free and passed CTest. The `loadbar-model` test runs the platform-free
+placement, design, readout and model-optimization suites through `tests/model_main.cpp`. It also
+runs `tests/low_power_layout.cpp`, the tests of the low-power mark in the CPU grid. The Windows
+test program `loadbar_tests` runs the same layout cases. On
+2026-12-21, with these tests, it took 0.11 s in Debug and 0.02 s in Release. A separate Debug
+build with
+`-fsanitize=address,undefined -fno-sanitize-recover=all` also passed.
+
+Commands, from the repository root:
+
+```sh
+cmake --preset linux-x64-debug
+cmake --build --preset linux-x64-debug
+ctest --preset linux-x64-debug
+cmake --preset linux-x64-release
+cmake --build --preset linux-x64-release
+ctest --preset linux-x64-release
+cmake --preset linux-x64-debug -B out/build/linux-sanitize-probe "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+cmake --build out/build/linux-sanitize-probe
+LSAN_OPTIONS=suppressions=$PWD/tests/linux/lsan.supp ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
+```
+
+Model cases that live in the Windows runner and in mixed suites (`tests.cpp`, `regression.cpp`,
+`continuity.cpp`, `metrics_upgrade.cpp`, `settings_window.cpp`) do not run on Linux yet.
+The Linux window is checked by hand (see below).
+
+### Linux telemetry
+
+CTest also runs `loadbar-linux-telemetry` (`tests/linux/`). The runner builds small fake `/proc`
+and `/sys` trees under `<build folder>/linux-fixtures` and removes them when all tests pass. With
+a multi-configuration generator (for example Ninja Multi-Config), the folder is
+`<build folder>/<configuration>/linux-fixtures`, so the tests of two configurations can run at the
+same time. The tests cover these areas:
+
+- Parsers: the procfs parsers and malformed text (short, long and incomplete records, two
+  `/proc/diskstats` records with one number or one name, route fields with another width than
+  `%08X` or `%04X`), and the range of each kernel type at its limits (`ifindex`, link `type`,
+  device numbers).
+- Discovery: a hybrid CPU, also with the third PMU list of Arrow Lake-H (`cpu_lowpower`) and with
+  the low-power E-cores of Meteor Lake in the `cpu_atom` list (no cache of level 3; cache data that
+  is not complete or differs between the two CPUs of one core; no mix of CPUs with and without that
+  cache), the low-power mark in two groups of tiles (`make_layout`: the E tiles, then the
+  low-power tiles in one row), sibling lists that differ or overlap through an offline CPU, PMU
+  lists that cannot be used, two core classes or two marks in one core, one block device of each
+  disk name class, more than 1,024 disks, WWID, model and interface read failures, unknown
+  operational states, and interface names (also with DEL or a C1 control), WWIDs and disk paths
+  that the model cannot keep. A sequence number and a WWID of two disks stay recorded when a later
+  disk fails the scan.
+- Counters: rates over two samples, counters that go back (also one CPU counter while the sums
+  grow), and CPUs that a scan removes or that only `/proc/stat` showed (they ask for a scan).
+- Devices: disks and interfaces that go away, come back or change (`diskseq`, `ifindex` before
+  and after the counters), two `/proc/diskstats` records (a read error that keeps the baseline and
+  the temperature), two hidden paths with the number 0:0 next to two disks (no read error), a
+  disk without `diskseq` after the kernel gave one (the scan fails, also when a new number comes),
+  a kernel that gave no `diskseq`, a rejected disk that stays rejected until
+  the scan and gets no old temperature after it, a disk that goes away before its temperature
+  read, no disk rate across a failed disk scan, WWIDs that two disks share, a scan that changes
+  only a disk label, changes during a scan, and a disk name check that was unknown at the scan.
+- Interface reads: the kind of each failure (`binding` for each `ifindex` failure, also a failed
+  final read and an index outside `int`; `counter` for a value of a confirmed interface), and a
+  final `ifindex` read that fails in a sample (a FIFO `rx_bytes` lets the test change the index
+  between two reads): no rate until the scan, also when the interface is as before again.
+- Network choice: an interface that appears while none is bound, a default route or a link state
+  that changes the automatic choice, no rate of a binding that a sample does not confirm (also when
+  the route returns before the scan), a selected interface that goes down, and a selected interface
+  with a route table that cannot be read. A direct read of an unknown operational state is a read
+  failure.
+- Settings: changes that restart the measurement (interval, interface choice, hidden disks during
+  a failed scan, resume) and hidden families.
+- Temperatures: cadence and back-off, exact sensor labels, malformed "Package id " and "Composite"
+  labels, other labels, channel numbers, read failures during the sensor search, two empty searches
+  with other reasons, and sensors that change after the scan or at a scan (also a sensor that is as
+  before again: no read until the scan). Also a disk that changes before its temperature read (no
+  temperature and no rates; the other namespace of its controller shows the rejection in the same
+  sample), another disk at a controller folder, one read for the NVMe namespaces of one
+  controller, no read of a controller whose disks are hidden, a scan of 1,024 disks, and no device
+  limits.
+- Drive power: no read on a sleeping controller or with a missing, failed or unknown power state,
+  a read with the state `unsupported`, a check before each sensor read (a FIFO input lets the
+  test change the state between two reads), and the sensor check on a sleeping controller.
+- Worker: the `eventfd` delivery, pause, failure, replacement and catalog.
+
+Five temperature tests count file opens with `inotify`. A UNIX socket in the fake tree gives the
+ENXIO of a SCSI `device/wwid`. The worker catalog test waits for the 2-second spacing of an
+early scan.
+
+On 2026-12-20 both presets passed 2/2 (Debug: telemetry 2.97 s). Builds with
+`-fsanitize=address,undefined` and with `-fsanitize=thread` also passed 2/2. clang-format 22.1.2
+(not the pinned 23.1.7) with the repository `.clang-format` found no difference in the Linux
+files and in the existing files under `src/` and `tests/`. The format-check target with the
+pinned 23.1.7 was not run on Windows.
+
+The read-only probe reads the real machine, prints text and writes nothing. It needs no root:
+
+```sh
+cmake --build --preset linux-x64-debug --target loadbar_linux_probe
+out/build/linux-x64-debug/loadbar_linux_probe --read-only 8
+```
+
+On the test laptop (Core Ultra 9 185H, one NVMe disk, Wi-Fi), the probe ran next to
+`mpstat`, `iostat -x`, `sar -n DEV`, `free -b` and hwmon files read by hand, with two busy
+loops and 32 MiB/s of direct disk reads and writes. Per-second values agreed within the
+sampling offset: CPU 100% on the loaded CPUs and the mean within 0.06 point of `mpstat`, disk
+throughput within 0.04% and active time within 0.2 point of `iostat` `%util`, network rates
+within 1.5% of `sar`, RAM used equal to `free` (total minus available) in 7 of 8 samples, and
+package and NVMe composite temperatures within one degree of hwmon read by hand. These checks
+show the sources and units, not a performance gate.
+
+### Linux renderer, settings file and lock
+
+CTest also runs `loadbar-linux-desktop` (`tests/linux/desktop_main.cpp`). It needs no display.
+The runner writes its files under `<build folder>/linux-desktop-fixtures` and removes them when
+all tests pass. The fallback font tests read the system fonts through fontconfig. For this test,
+CTest sets `HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` to folders under
+`<build folder>/linux-desktop-home` and removes `FONTCONFIG_FILE`, `FONTCONFIG_PATH` and
+`FONTCONFIG_SYSROOT`. fontconfig thus reads the configuration of the system, and not the font
+folders, the fontconfig settings or the font cache of the user. With a multi-configuration
+generator, both folders are under `<build folder>/<configuration>`.
+When a font folder has no current cache, fontconfig writes one into the first cache folder of
+that configuration that the test user can write. On the tested system, only root can write the
+first one (`/var/cache/fontconfig`), so the cache goes under the test home. The settings tests
+stop a run as root before the renderer tests. Pango initializes this system configuration also
+when the renderer uses the application font. The renderer tests draw the invented cases of
+`tests/linux/render_cases.cpp` on Cairo image surfaces.
+No check needs the exact pixels of a font. The tests cover these areas:
+
+- Renderer: the cores and the meters are at the positions of the model layout and have the
+  colors of their values. The RAM meter of each state (valid, warming up, stale, unavailable,
+  error, retained) has its own colors at three known points. A retained value draws the same
+  frame as the valid value. A hot core has a glow and an idle core has none. The hover values stay
+  in the graphic boxes. The readout text of a left edge is the text of the right edge turned
+  through 180 degrees, and its length is the width of the text of a top edge. Scale 2 gives two
+  times the pixels in each direction, the same colors and a border of one device pixel. A surface
+  of 92 device pixels at scale 1.5 (61.33 DIPs) has the far border on its last whole pixel.
+  A context with a changed Cairo state (a path, the operator, the source, the line width, cap,
+  join, miter limit and dash, the fill rule, the antialias, the tolerance, a hairline with Cairo
+  1.18 or newer, the font options and the font size) gives the frame of a new context. After the
+  frame, the context has its operator, line width, fill rule and antialias again and no current
+  point. The test program replaces `cairo_image_surface_create` (for a glow mask),
+  `cairo_font_options_create` and `cairo_scaled_font_create` with functions that count their
+  calls and can make one selected call fail. For each call of the three functions in a frame of
+  the valid case, a new renderer draws a frame in which only that call fails. A call that fails
+  the frame leaves no layout and no path; a call that the frame does not need gives the good
+  frame. The next frame has the pixels and the layout of the frame of a new renderer, and each
+  function has a call that fails the frame. With Pango 1.57.0 the frame makes 2 glow masks, 9
+  font options and 3 scaled fonts; 7 of the font options are not needed for this frame (the
+  options of the image surface, and two for the metrics of each font). After a good frame, a
+  context in an error state, a finished surface and a failed glow mask each fail the frame and
+  leave no layout (`hit_test` gives 0). A context with a path and a current point of the caller
+  has neither after a good frame and after a frame with no font. A size with a value that is not a
+  number, infinite, 0, negative or just outside a range of the model (`BarSize`) draws nothing
+  and leaves no layout and no path, and the ends of the ranges are accepted. Also the mark of a
+  fallback monitor, a bar that is too small, a Cairo context in an error state, and each case on
+  each edge at scales 1 and 2.
+- Font: Geist Mono loads from the copy next to the test. A missing file, a file that is not a
+  font and a font file of another family (the system sans-serif font) give the fallback font with
+  a reason and the same gauge colors. With a fontconfig configuration with no font (a file in the
+  test folder that the test makes the current configuration), a missing font file gives an empty
+  family, a reason with the file name, and a frame that fails, draws nothing and leaves no layout.
+  A font file that is removed before the first frame fails the frame. A font file that is removed
+  after a good frame fails the next frame with another transformation, which uses the texts of
+  the cache. Pango writes warnings for both. Geist Mono has
+  each character of the texts of the cases. The tests need a system sans-serif font that is not
+  Geist Mono and a system monospace font.
+- Settings file: the `XDG_CONFIG_HOME` and `HOME` rules, a missing file, the first file (its text,
+  the modes 0600 and 0700, no temporary file), a symbolic link whose target is missing (the first
+  file does not replace it, the load gives ENOENT, and no temporary file stays), a round trip with
+  quoted and non-ASCII identifiers, a text without a line end, a file that does not decode (also
+  in a folder that is not writable: the decode error, no write), a file that is not UTF-8, a file
+  over the size limit and at the limit, a folder or a FIFO in place of the file, settings that are
+  not valid, a folder that is not writable and a folder that cannot be made. Under umask 0777, a
+  replace and the first file in a folder that exists give a file with mode 0600 that the next
+  read opens. These tests need a user that is not root.
+- Lock: the `XDG_RUNTIME_DIR` rules, the first holder, a second holder in this process and in a
+  child process (an empty result, not an error), a released lock, a symbolic link and a missing
+  folder. The lock file has mode 0600 and the sticky bit, also after a second lock of a file that
+  has the bit already.
+- C++ allocations: the test program replaces the global `operator new` and `operator delete`
+  (`tests/linux/allocation_failure.cpp`), so that one C++ allocation of the test thread fails: a
+  throwing form throws `std::bad_alloc`, and a nothrow form gives null. For each entry point, run
+  n makes allocation n of the call fail, for n = 1, 2, 3 and on, until a call makes fewer than n
+  allocations; that call must succeed. Each run must end with an exception, an error value,
+  false (for `draw`) or the result of a call with no failure, and must leave the open file
+  descriptors (`/proc/self/fd`) as they were. The process must not end. The entry points and
+  their checks:
+  - `settings_path`, `read_settings`, `write_settings` over a good file, and `load_settings` with
+    no file, with a good file and with a damaged file. The settings folder holds no name other
+    than the settings file. A failed write leaves the old settings, a failed load with no file
+    leaves no file or the first file, and a good or a damaged file does not change. A short text
+    of `encode_settings` (its stream can fail with no exception) thus cannot get into the file.
+  - `lock_path`, and `acquire_instance` of a free lock and of a lock that another descriptor
+    holds. After a failed `acquire_instance`, a new call gets the lock.
+  - `default_font_file`, the `Renderer` constructor with the application font and with a missing
+    font file, `Renderer::draw` of the valid case on a new renderer, and `hit_test`. The test
+    program also replaces `FcConfigCreate`, `FcConfigReference` and `FcConfigDestroy` to count
+    the fontconfig configurations: after each run of the constructor, the count is the count
+    before the run. A failed `draw` leaves no layout and no path, and the next frame has the
+    pixels and the layout of the frame of a new renderer.
+
+  The allocations of C code (GLib, Pango, Cairo, fontconfig) are not counted. An allocation
+  failure inside GLib ends the process. With GCC 15.2 and the `libstdc++.so.6.0.35` of the tested
+  system (package `libstdc++6` 16-20260322), CTest in the build folders of the two presets gave
+  these counts of failure points on 2026-12-21 (Debug / Release where they differ):
+  `settings_path` 12, `read_settings` 7, `write_settings` 40 / 42, `load_settings` 28 / 30 (no
+  file), 7 (good file) and 7 (damaged file), `lock_path` 4, `acquire_instance` 0,
+  `default_font_file` 46 / 52, the constructor 0 (application font) and 3 (missing font file),
+  `draw` 40 and `hit_test` 0. Some counts depend on the length of the paths: a longer path can
+  need one more allocation of a string. The fixture folder of Release is two characters longer
+  than that of Debug; with a fixture folder of the same length, both presets gave the same counts
+  for `write_settings` and `load_settings`. The constructor with the application font makes no
+  C++ allocation, because each text fits in the buffer of `std::string` (15 bytes). The stream of
+  `decode_settings` gives no settings when its allocation fails, so 3 points of `read_settings`
+  give the decode error of a good file.
+
+The render tool writes a PNG file of one case. It is not built by default and not installed:
+
+```sh
+cmake --build --preset linux-x64-debug --target loadbar_linux_render
+out/build/linux-x64-debug/loadbar_linux_render --list
+out/build/linux-x64-debug/loadbar_linux_render readme top 1920 60 1 out/readme.png
+```
+
+The tool, and the test program when you start it by hand, use the environment of the caller:
+fontconfig reads the font folders and the settings of the caller and can update the font cache of
+the caller. To keep them out, set `HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`
+to folders under `out/` and remove `FONTCONFIG_FILE`, `FONTCONFIG_PATH` and `FONTCONFIG_SYSROOT`.
+
+The arguments are the case, the edge, the length (1 to 16384) and the thickness (0 to 16384) in
+whole DIPs, the device scale (1, 2, 3 or 4) and the file, as a window of GTK 3 has whole logical
+pixels and a whole scale. Another value gives the usage text and exit code 2. A thickness under
+the minimum of the model layout is raised to that minimum, rounded up to a whole DIP. The PNG file
+has the length and the thickness times the scale in pixels. A PNG file with more than 32767
+pixels in one direction, the limit of Cairo, gives a message and exit code 2 before the tool
+makes the surface. The renderer tests check the argument function and the limit function of the
+tool and that Cairo has the same limit; the exit codes of the tool have no automatic test. The
+case `readme` is the first frame of `tests/readme_frames.cpp`. On 2026-12-21 its PNG differed
+from the first frame of `docs/media/loadbar-readout-demo.gif` by more than 30 (the sum of the three
+channels) in 3.1% of the pixels, at the edges of shapes and in the text. The case
+`readme-graphics` differed from the first frame of `docs/media/loadbar-demo.gif` in 0.8% of the
+pixels.
+
+Pango initializes the system configuration of fontconfig (`FcInit`), and fontconfig 2.17.1 loses
+320 bytes there; a program that only calls `FcInit()` shows the same leak. The sanitizer build of
+the first section therefore needs the suppression file of the tests:
+
+```sh
+LSAN_OPTIONS=suppressions=$PWD/tests/linux/lsan.supp ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
+```
+
+On 2026-12-21 both presets passed 3/3 with no warning (Debug: desktop 2.65 s). A build with
+`-fsanitize=address,undefined` passed 3/3 with this suppression file and gave no UBSan report.
+In that build the render tool wrote the same PNG files as the Debug build. clang-format 22.1.2
+found no difference in the new Linux files.
+
+### Linux application
+
+`loadbar-linux-desktop` also runs the tests of `src/app/linux` that need no display:
+
+- Dock geometry (`tests/linux/dock.cpp`): `device_rect` (the scale, the size and the `int` limits);
+  `monitor_work_area` (one area for each monitor, one area of all monitors, the area of the next
+  monitor that reaches into the monitor by one pixel, values that are not valid); `free_area` (the
+  own strut on each edge, a side of another panel, a monitor that is not at the origin, the own
+  strut after a change of the root size and with a side less than one logical pixel away, a strut on
+  another monitor, the sides moved inward to a multiple of the scale, a strut deeper than the root,
+  an inset deeper than the monitor, values that are not valid); `DockShell` on each edge (QUERYPOS
+  and SETPOS, the rounding up to a multiple of the scale, the cut to the free area, also for a
+  rectangle at the `int` limits); `strut_partial` and `strut_region` on each edge (also a bar that
+  is not at the edge of the root and a monitor that is not at the origin); and `place_dock`. The
+  `place_dock` cases are each edge at scale 1 and 2 (multiples of the scale, at least 40 DIPs, a
+  second placement with the own strut gives the same bar), a top panel of 37 logical pixels at scale
+  2 (the bar goes below it and its strut holds both), a side bar below the panel, the automatic
+  edge, two monitors side by side (the outer edge gets a strut, the edge between them gets none), a
+  mirror, two monitors above each other, a legacy percentage (a good placement converts it in the
+  settings, and a failed placement keeps it), the scale in the placement (scale 1 at text scale 2
+  and scale 2 at text scale 1 give the same window but two placements), and each error.
+- A change of the primary monitor (`monitor_change_tests`): on each edge, the old monitor has the
+  strut of the bar, and the new monitor has a panel as deep as that strut. The bar on the new
+  monitor does not cover the panel, and its placement is that of a bar with no old strut.
+- A panel in device pixels (`device_panel_tests`): a panel of 25 device pixels on each edge at scale
+  2 and 3, with the bar on each edge and in the three monitor layouts of `replacement_tests`. The
+  bar covers no pixel of the panel, each side of its window is a whole logical pixel, and a second
+  placement with the own strut does not move it.
+- The record of the struts (`own_struts_tests`): after the struts top, bottom and top, the work area
+  can hold the top strut, then the bottom one, then the top one again, and from then on the bottom
+  strut is no longer an own strut; a work area with no strut keeps the record; when the work area
+  fits two struts, the newer one counts; each edge at scale 2, with the side of the work area 0, 1
+  and 2 device pixels away; the work area of another monitor, with a common part of less than one
+  logical pixel; values that are not valid; and the limit of eight struts.
+- Late work areas (`late_work_area_tests`): the bar changes from the top to the bottom and back
+  while the work area holds the first strut. Then, in four configurations of monitors and scale
+  with 4,240 cases each, up to three placements follow each other while the work areas hold any
+  earlier strut (but never an older one than at the placement before). Each placement must be that
+  of a bar with no earlier strut.
+- Rounded monitors (`rounded_monitor_tests`): two monitors side by side or above each other at scale
+  2 and 3, with a common side that is not a multiple of the scale, and one work area for each
+  monitor, as Mutter gives them. The bar and its strut cover no pixel of the other monitor.
+- Placement after a change (`replacement_tests`, 864 cases): each edge; the scale from 1 to 2, 2 to
+  1, 1 to 3 and 2 to 3; one monitor at the origin, a monitor that is not at the origin, or a monitor
+  whose right and bottom sides are not those of the root; a root of the same size, a smaller root
+  and a larger root; 40 and 41 DIPs (41 is an odd number of device pixels at scale 1); no panel, a
+  panel of 37 logical pixels on the edge of the bar, or the GNOME top bar. The test places the bar
+  in the old state, gives a work area as a window manager makes it from the old strut (the deeper of
+  the panel and the strut on each side, measured from the edge of the root), and places the bar
+  again. The window, the strut and the record of the strut must be those of a first placement in the
+  new state (or both fail), and a further placement with the new strut must not move the bar.
+- Edge change (`edge_change_tests`, 1,440 cases): from each edge (also the automatic edge) to each
+  other edge; scale 1, 2 and 3; the three monitor layouts of `replacement_tests`; 40 and 41 DIPs;
+  no panel, a panel of 37 logical pixels on the old or on the new edge, or the GNOME top bar. The
+  bar on the new edge with the strut of the old edge in the work area must have the window, the
+  strut and the record of the strut of a first placement on the new edge, and a further placement
+  with the new strut must not move it.
+- Start steps (`tests/linux/application.cpp`): `lock_step`, `start_settings` (a missing file, a
+  good file, a damaged file that does not change, no settings path; the path for the menu only
+  after a good read or a first file), `font_step` (the application font, the fallback font, no
+  font) and `font_file_near` (the build layout, the install layout, a folder, a symbolic link to a
+  regular file, no file).
+- An edge of the menu (`choose_edge`, with a placement of the test): a new edge places the bar and
+  writes the file, and the same edge writes the file with no placement; after a failed placement on
+  the new edge, the settings get the old edge, the bar goes on the old edge again, a message says
+  so and the file is not written; when the old edge fails too, the bar is hidden with the second
+  error; with no path the file keeps its text and the new edge holds until the bar stops; a failed
+  write (a folder of the path is a file) gives the error. The result is `unsaved` (the status line
+  of the Settings window) with no path, also for the same edge, and after a failed write; it is
+  not after a good write, the same edge with a path, or a failed placement.
+- `WorkerLink` and `text_scale`: a delivery of another worker or generation, the first delivery
+  after a failure, Retry, the placement inputs (the processors, their class, their low-power mark
+  and the number of disk widgets), a failure with and without a delivery, suspend and resume, old
+  values that become stale, and the limits of the text scale. `next_refresh`: the time when a value
+  becomes stale; with visible details, also each change of the age of a retained value, before and
+  after a failure of the worker; and no time in a suspend. The catalog of the link: a delivery
+  with no catalog keeps the last catalog, and a delivery that is not accepted does not change it.
+  After `reconfigure` (a new interval or new devices from the Settings window), only the deliveries
+  of the new generation are accepted. The readings with no source on Linux (the GPU readings and the
+  RAM temperature) stay unavailable in a suspend and a resume. `select_network`: another interface
+  has no value, peak or retained value of the old one and is warming up; the same interface keeps
+  its rates; an interface that the catalog does not have is unavailable; after a failure of the
+  worker, the new interface has the error.
+- Rules of the Settings window (`tests/linux/settings_rules.cpp`): `device_choices` (Automatic and
+  Hide; the order of the catalog; the adapter number for the same label; no row for a device with no
+  identity or with the identity of another device; the rows for an ambiguous and a disconnected
+  saved device; Hide keeps the identity of the device), `drive_rows` and `set_drive_shown` (a hidden
+  disk; the texts for no disk and a failed discovery; the limit of hidden disks), `Recovery` and
+  `status_notice` (the order of the texts: placement, worker, save, network; no GPU text), the text
+  for invalid settings, `commit_settings` and `readings`. `commit_settings`: each placement input
+  places the bar once with the new settings and writes the file; the other changes write the file
+  and do not place the bar; a new interval or new devices give a new worker configuration, a new
+  network interface gives the network mark, and `show_tooltips` gives the tooltip switch; after a
+  failed placement the old settings are placed again and the file is not written, and when they fail
+  too, the result has both errors; the legacy percentage stays only with the same thickness, and the
+  file gets the DIPs of a percentage that the placement converts; with no path the settings apply
+  and the file keeps its text; a failed write applies the settings and gives the error. `readings`:
+  the order of the rows (temperatures, processors, gauges, disks, the detail of the catalog), the
+  rows of a hidden GPU, network or disk, the rows of temperatures that are off, and the rows of the
+  disk discovery when there is no disk.
+- The pointer (`tests/linux/pointer.cpp`): `PointerState` (a motion or a button event starts the
+  hover and gives the position, a leave event ends the hover and clears the position, and a move
+  of the window clears the position and keeps the hover; an enter event is not an input). The
+  functions of the activity guard: `last_activity` (1 ms more than the idle time, and the start of
+  the clock with no overflow), `first_input_after` (it keeps the first later input until a pointer
+  event ends it), `activity_outside` (it hides only for an input after the last pointer event,
+  when the input is older than the margin) and `without_autolaunch` (the entries of a D-Bus address
+  that start no bus, in their order). `OpenCalls`: the end runs the callback of each open call,
+  does not wait with no open call or after the last callback, stops at its limit when a callback
+  does not come, and leaves no timer.
+- The start of a bus connection (`tests/linux/bus_start.cpp`): `BusStart` with a socket that listens
+  and never answers. The constructor does not block, the limit gives one error and cancels the
+  connection, and an end before the limit cancels it with no result and leaves no timer. A bus that
+  is not there gives the error of GIO, and the limit then gives no second result. No test has a bus
+  that answers: checks 12 and 21 below have one.
+- The text of the tooltip (`tests/linux/renderer.cpp`): `metric_tooltip` gives the same text with
+  the layout of the Linux renderer as with the layout of the model, on each processor, on each block
+  and between two blocks. The test of the model (`tests/design.cpp`) shows that the text between two
+  blocks is only the line "Right-click for Settings and Exit".
+- C++ allocations, as above: `place_dock` 14, `lock_step` 2, `start_settings` 17 / 19 (Debug /
+  Release), `choose_edge` 31 / 34 and 11 / 12 after a failed placement, `font_step` 4,
+  `font_file_near` 76 / 88, `WorkerLink::fail` 29, `WorkerLink::select_network` 30,
+  `WorkerLink::set_suspended` 32, `device_choices` 14, `drive_rows` 3, `set_drive_shown` 3,
+  `readings` 81, and `commit_settings` 31 / 34 and 8 / 9 after a failed placement failure points.
+  The counts of `start_settings`, of `choose_edge` and of `commit_settings` depend on the length of
+  the fixture path, as the counts of `write_settings`. A run of `start_settings` ends with an
+  exception, the settings of the file, or the first settings with a message, and the file does not
+  change. A run of `choose_edge` ends with an exception, or with the file of the new or the old
+  settings (with the error after a failed write). After a failed placement, a run ends with an
+  exception or with the old edge, and the file does not change. A run of `commit_settings` ends with
+  an exception, or with the new settings and the file of the old or the new settings (with the error
+  after a failed write). After a failed placement, a run ends with an exception or with the old
+  settings, and the file does not change. A run of the other entry points ends with an exception or
+  the good result.
+
+The window code (`application.cpp`, `settings_window.cpp`, `x11.cpp` and `main.cpp`) has no
+automatic test. Check it by hand under Xvfb, never on the desktop of a person. `xvfb-run` starts a
+new X server with no window manager, so a window manager does not change the work area or the
+windows. Give each run its own `HOME`, `TMPDIR`, XDG folders and `XDG_RUNTIME_DIR` under `out/`, and
+a settings file. The edge is the third field of the settings line (1 left, 2 top, 3 right, 4
+bottom), and `always_show_readout` is the second last field. For example, a bottom bar at scale 2:
+
+```sh
+root=$PWD/out/xvfb/bottom-2
+mkdir -p "$root/tmp" "$root/home/.config/loadbar" "$root/run" && chmod 700 "$root/run"
+printf 'Loadbar 14 4 40 1000 "" "" "" 0 0 1 0 0 0 1 1 1 1 1 ""\n' \
+    > "$root/home/.config/loadbar/settings"
+env -i PATH=/usr/bin:/bin HOME="$root/home" TMPDIR="$root/tmp" \
+    XDG_CONFIG_HOME="$root/home/.config" XDG_CACHE_HOME="$root/home/.cache" \
+    XDG_DATA_HOME="$root/home/.local/share" XDG_RUNTIME_DIR="$root/run" NO_AT_BRIDGE=1 GDK_SCALE=2 \
+    xvfb-run -a -s "-screen 0 3072x1920x24" sh -c '
+        out/build/linux-x64-debug/loadbar & pid=$!
+        id=$(xdotool search --sync --onlyvisible --name "^Loadbar$" | head -1); sleep 3
+        xwininfo -id "$id"
+        xprop -id "$id" _NET_WM_WINDOW_TYPE _NET_WM_STRUT_PARTIAL _NET_WM_STATE _NET_WM_DESKTOP
+        xwd -root -silent > "$HOME/root.xwd"
+        kill -TERM "$pid"; wait "$pid"; echo "exit $?"'
+```
+
+The checks and their expected results. The bar is not thinner than the readable minimum of the
+model, and that minimum depends on the processors. The thicknesses below are for a CPU with a
+minimum of not more than 40 DIPs at scale 1 on these screens, for example a hybrid CPU with 12
+large tiles and 10 small tiles (also when 2 of them have the low-power mark).
+
+1. Each edge at scale 1 (`1536x960x24`) and at scale 2 (`GDK_SCALE=2`, `3072x1920x24`): the
+   window is at the edge, 40 DIPs thick (80 device pixels at scale 2) along the whole side, with
+   `_NET_WM_WINDOW_TYPE_DOCK`, the states sticky, skip taskbar and skip pager, the desktop
+   4294967295 (all desktops), and a `_NET_WM_STRUT_PARTIAL` of the thickness on its edge from the
+   first to the last pixel of the side. `SIGTERM` gives exit code 0.
+2. Hover and tooltip (`xdotool mousemove` over the bar with `always_show_readout` 0): the readings
+   show on hover, and a tooltip shows the details of the gauge under the pointer. With the pointer
+   still, the tooltip shows about 0.5 s later (the delay of GTK), also with an interval of 250 or
+   400 ms, and a shown tooltip gets the values of each new sample. The hover starts with the first
+   motion event in the bar, not with the enter event.
+3. Menu (`xdotool click 3`): while the worker runs, the menu has **Settings / metric details…**, a
+   separator, the five edges, a separator and **Exit**, with the check mark at the edge of the
+   settings. **Exit** gives exit code 0 and leaves no window. The keys select an item (`xdotool key
+   Down Return`; no item is selected when the menu opens, the first **Down** selects **Settings**,
+   and the second selects **Automatic**). Select each edge in turn: the window, the strut and the
+   edge in the settings file change, and the old strut goes. Select the edge of the settings: the
+   bar stays, and the file is written again (a new inode). With a settings folder of mode 500, a
+   selection moves the bar, prints the error of the write and does not change the file. With a
+   damaged settings file, a selection moves the bar, prints that the file is not written, and the
+   file keeps its text. At scale 3 on 1536 x 864 under a top panel of 111 device pixels
+   (`GDK_SCALE=3` and work area hints `0, 111, 1536, 753`), **Left** has no space: the bar stays on
+   **Top** with its window and strut, one message gives the error and says that the new edge is not
+   applied, the file keeps **Top** (the same inode), and the menu opens again with the check mark at
+   **Top**.
+4. A second start while the bar runs: a note and exit code 0; the first bar stays. `SIGINT` then
+   gives exit code 0.
+5. A close request (`WM_DELETE_WINDOW`) and a destroy of the window (`xdotool windowclose`): exit
+   code 0. GDK prints a warning for the destroy.
+6. A window scale and a text size that change while the bar runs: an XSETTINGS manager (for
+   example `Gdk/WindowScalingFactor` and `Gdk/UnscaledDPI` as in GNOME) makes the bar place itself
+   again. At scale 2 and a text size of 125%, the bar is 50 DIPs thick (100 device pixels). A
+   change from scale 1 at 200% to scale 2 at 100% keeps 80 device pixels. The resolution of GDK:
+   with no XSETTINGS, `GDK_DPI_SCALE=1.5` or the X resource `Xft.dpi` 144 gives 60 pixels at scale
+   1. `GDK_SCALE=2` with the XSETTINGS of GNOME at scale 2 gives 160 device pixels (the limit in
+   `docs/architecture.md`).
+7. No display: a message and exit code 1. `GDK_BACKEND=wayland`: exit code 1. No
+   `XDG_RUNTIME_DIR`, or a relative one: a message and exit code 1. A damaged settings file: a
+   message with the file and the error, the bar starts, and the file does not change. A missing
+   settings file: the first file and no message. No font next to the program: the fallback font,
+   a message, and the bar starts. No system bus (`DBUS_SYSTEM_BUS_ADDRESS` with no server, or
+   empty): one message, and the bar starts.
+8. A top panel in the work area: a small X11 program sets the hints of a window manager
+   (`_NET_SUPPORTING_WM_CHECK`, `_NET_SUPPORTED` with `_NET_CURRENT_DESKTOP`, `_NET_WORKAREA` and
+   `_GTK_WORKAREAS`, `_NET_CURRENT_DESKTOP` 0, and `_NET_WORKAREA` and `_GTK_WORKAREAS_D0` `0, 74,
+   3072, 1846`). At scale 2, the top bar is at y 74 with a strut of 74 plus its thickness (154), a
+   left or right bar starts at y 74 (strut start 74), and the bottom bar does not change. With `0,
+   25, 3072, 1895` (a panel of 25 device pixels), the top bar is at y 26 with a strut of 106. A
+   right bar with `0, 0, 3047, 1920` ends at x 3046. With only `_NET_WORKAREA` in the hints, the top
+   bar is also at y 26. When the current desktop is 1, the bar uses the area of that desktop. When
+   `_GTK_WORKAREAS_D0` has only areas with no width or no height and `_NET_WORKAREA` has the panel,
+   the bar is also below the panel.
+9. The installed program: `cmake --install <build folder> --prefix <folder under out/>`, then the
+   check of step 1 with `<prefix>/bin/loadbar`, with no message about the font.
+10. A shown tooltip and failed frames: the font file goes away and the text size changes (the
+    renderer then fails). The tooltip goes away; when the font comes back and the text size
+    changes again, the tooltip of a top bar comes back with no move of the pointer. A bottom bar
+    moves when its thickness changes, so its tooltip comes back at the next move of the pointer.
+11. A bar of 41 DIPs at scale 1 (an odd number of device pixels that is more than each readable
+    minimum above), then the work area hints of a window manager that counts its strut
+    (`0, 41, 3072, 1879` for a top bar, `0, 0, 3031, 1920` for a right bar), then scale 2 in
+    XSETTINGS: the top bar is at y 0 with a strut of 82, the right bar at x 2990 with a strut of
+    82.
+12. Suspend with a private bus: a `dbus-daemon` under `out/` with its own configuration file is
+    the system bus (`DBUS_SYSTEM_BUS_ADDRESS`), and a small program on that bus owns
+    `org.freedesktop.login1` and sends `PrepareForSleep`. Never send this signal on the system bus
+    of the computer. `PrepareForSleep(true)` stops the reads of the worker (`syscr` in
+    `/proc/<pid>/io`) and the frames; `PrepareForSleep(false)`, a release of the name and the end
+    of the bus each start them again.
+13. A leave event while the X server keeps the pointer in the bar: a small X11 program holds a
+    pointer grab (`XGrabPointer` on the root window), so the bar gets a leave event and
+    `XQueryPointer` still gives the bar. The tooltip goes away and does not come back with new
+    frames, also when a failed frame came before the leave event. When the grab ends (an enter
+    event with no motion event), the tooltip and the hover values do not come back; the next move
+    of the pointer in the bar gives them again. While the menu is open, a move of the pointer in the
+    bar gives no tooltip; after **Escape**, a move gives the tooltip again.
+14. The Settings window. Start the bar with `dbus-run-session` in `xvfb-run`, and do not set
+    `NO_AT_BRIDGE`. Then GTK and a reader use the private accessibility bus of the run. A reader
+    (for example a Python program with `Atspi` of GObject Introspection) gives the fields, the
+    check boxes, the buttons with their state, the status line and the readings list. D-Bus accepts
+    a socket path of at most 99 bytes, so `XDG_RUNTIME_DIR` and `TMPDIR` must be a short folder.
+    Make no picture of the window, and print no text of the Network field, the drive list or the
+    readings list: they show the model of a disk and the names of the interfaces. Do not change the
+    drive list or the Network field in a check, because the file then gets the identity of a disk
+    or an interface of the computer. With no window manager, a message window does not get the
+    keyboard focus: give it the focus (`xdotool windowfocus`) before **Return**. The checks:
+    - The first item of the menu opens the window (800 x 760 at 8, 8 at scale 1). **Apply** and
+      **Cancel** are disabled, **Retry monitoring** does not show, and the readings list has two
+      columns and changes with the samples. The item again shows the same window. **Exit Loadbar**
+      gives exit code 0.
+    - The **Monitor** and **GPU** fields and **Open Task Manager on click** are disabled, with their
+      tooltips.
+    - A new thickness, edge and **Display CPU usage always as squares** enable **Apply** and
+      **Cancel**. **Apply** places the bar with the new thickness and edge, writes the file, and
+      disables **Apply** and **Cancel** again.
+    - **Cancel** gives the values of the settings back. Then **Apply** and **Enter** do nothing.
+    - **Escape**, **Close** and a close request (`WM_DELETE_WINDOW`) hide the window with no change.
+      The menu item then shows the values of the settings. **Enter** in a field applies the values.
+    - Enter a nonnumeric thickness and choose **Apply**. The validation dialog should mention
+      editable fields only. Check that the file does not change.
+    - A settings folder of mode 500, then **Apply**: the bar gets the new values, a message window
+      says that they could not be saved, the file does not change, and the status line shows.
+    - At scale 3 on 1536 x 864 under a top panel of 111 device pixels, **Left** and **Apply**: a
+      message window says that the placement is not applied. The bar stays on **Top** with its
+      strut, the window keeps **Left**, and the file does not change.
+    - An edge item of the menu while the window shows: the bar and the file get the new edge. A
+      window with no change shows the new edge; a window with a change keeps its values, and
+      **Apply** then applies them.
+    - A larger text size that leaves no space for a left bar at scale 2: the bar hides, a message
+      shows, and the window shows the status line and **Retry monitoring**. **Retry monitoring**
+      places the bar again and gives a second message. With the old text size, the bar shows again,
+      and the status line and **Retry monitoring** go.
+15. An enter event with no motion event: a small X11 program maps an override-redirect window
+    over the bar under the still pointer, and then unmaps it. The map gives a leave event, and the
+    tooltip goes. The unmap gives an enter event (detail nonlinear) with no motion event, and
+    `XQueryPointer` gives the bar. In the next 3 s, no tooltip shows. A move of one pixel then
+    gives the tooltip about 0.5 s later, and a move out of the bar hides it at once.
+    `xev -id <bar> -event mouse` gets the enter and leave events of the bar but no motion event,
+    because GTK selects the motion events with XInput 2. Thus a record of `xev` with no motion event
+    does not show that the X server sent no motion event to the bar.
+16. The states of the activity guard, with private buses (`dbus-daemon` with its own
+    configuration):
+    - With no `WAYLAND_DISPLAY`, the bar asks no idle monitor, also when the session bus has one,
+      and writes no message.
+    - With `WAYLAND_DISPLAY` and no session bus, or with a session bus that has no idle monitor, the
+      guard is off, and the bar writes one message.
+    - A program `dbus-launch` that only counts its calls is the first one in `PATH`, with
+      `NO_AT_BRIDGE=1` and `GIO_USE_VFS=local`, so no library uses the session bus. With
+      `autolaunch:` in `DBUS_SESSION_BUS_ADDRESS`, or with no address and a file
+      `$XDG_RUNTIME_DIR/bus` that is no socket, there is no call. With `autolaunch:` and another
+      address, or with `autolaunch:` and the socket `$XDG_RUNTIME_DIR/bus`, the guard uses that bus.
+    - A small fake idle monitor on the session bus answers `GetIdletime`. The bar asks it once at
+      the start and then only while a tooltip shows. An idle time of 0 while the pointer rests in
+      the bar hides the tooltip in about 0.2 s, and the bar asks no more. The next motion shows the
+      tooltip again.
+    - After an error of the fake, the guard stops with one message, and the tooltip stays until the
+      leave event.
+    - A false enter event: a test library removes the leave events of GDK, and the program of check
+      15 maps its window over the bar while a tooltip shows. The fake then gives one input, and the
+      program unmaps the window at once, so an enter event comes after the input. The tooltip goes
+      in less than 1 s. With the enter event and no input, the tooltip stays.
+    - The end while a call is open: a fake idle monitor that does not answer, then `SIGTERM` or
+      `SIGINT`, also with a shown tooltip, an open menu or the Settings window; and a bus that
+      accepts the connection but does not authenticate the bar. A test library (`LD_PRELOAD`)
+      writes a line for each call of the guard, for each callback and for the end of the
+      cancellable. Each callback runs, the cancellable goes, and the exit code is 0. With a bus
+      that authenticates the bar but does not answer `Hello`, the window goes at once, and the
+      program ends about 0.5 s after the signal with exit code 0 and no callback. Use
+      `NO_AT_BRIDGE=1` and `GIO_USE_VFS=local` for the two buses that do not answer: else GTK waits
+      for them before the bar shows.
+17. A percentage thickness of an old version: with the thickness 40 and the percentage 10 in the
+    settings file (`... 0 0 1 10 0 ...`), a top bar at scale 1 on `1920x1080x24` is 108 pixels
+    thick, and the file does not change. The Settings window shows the thickness 108. A thickness of
+    40 and **Apply** then give a bar of 40 pixels and a file with the percentage 0.
+18. A motion between **Apply** and the next draw: GTK gives the click of a button 250 ms after its
+    key. Stop the process (`SIGSTOP`) after the key and before the click, move the pointer in the
+    bar, and let the process continue. A test library writes a line for each tooltip text of the
+    query and for each `gtk_widget_trigger_tooltip_query` of the bar. After **Apply** with another
+    content alignment, the query of the motion gives no text; the bar asks for a new query after the
+    next frame, and that query gives the text. Let the process continue less than 500 ms after the
+    key: the key hides the tooltip, and GTK stops a new tooltip that still waits at that time.
+19. A late work area: a small X11 program sets the hints of a window manager, as in check 8, and
+    changes the work area only when the check asks for it. It gives the area with the strut of a top
+    bar. Then select **Bottom** and **Top** with no new area: the bar is on the top edge of the
+    screen again (y 0 with a strut of 40 at scale 1; under a panel of 74 device pixels at scale 2, y
+    74 with a strut of 154). The same holds for **Left**, **Right** and **Top**, and after the next
+    new area.
+20. The ages after a failure of the worker: a test library (`LD_PRELOAD`) makes each C++ allocation
+    outside the main thread fail when a file exists. With the Settings window open, the ages in the
+    readings list go on after the failure (read them two times, some seconds apart). With the
+    pointer at rest over the processors, the ages in the tooltip change each second. With no tooltip
+    and no window, the main thread does not wake up for the ages (`voluntary_ctxt_switches` in
+    `/proc/<pid>/task/<pid>/status`). Remove the file and select **Retry monitoring**: the readings
+    list has current values again.
+21. A system bus that does not answer: `DBUS_SYSTEM_BUS_ADDRESS` is the socket of a small program
+    that accepts the connection and writes nothing, or that authenticates the bar and does not
+    answer `Hello`. The bar shows at once and draws new values. After 10 s there is one message, and
+    no second one after 28 s (GDBus stops its wait for the answer to `Hello` after 25 s). `SIGTERM`
+    or `SIGINT` before and after the message gives exit code 0: at once, or after about 0.5 s while
+    a `Hello` has no answer. When the first placement fails, the program ends with exit code 1 in
+    the same times. With a bus that answers (check 12) there is no message for no system bus.
+
+Xvfb cannot change the size of its root window (its RandR has one mode, and `xrandr --newmode`
+adds none), so a change of the root size has only the test of `replacement_tests`.
+
+`xwd` writes the window or the screen as an X window dump. Convert it to PNG with a tool that
+reads XWD (for example ImageMagick). A screenshot of a tooltip of a disk shows the model of the
+disk: do not share it.
+
+These checks cannot show the behavior of a window manager and of the session: the work area, the
+GNOME top bar, maximized windows, the strut that a window manager keeps, a fullscreen window, the
+lock screen, a suspend and the pointer events that XWayland sends when the pointer goes to a
+Wayland window. Check these on a GNOME desktop.
+
+A headless GNOME Shell (`gnome-shell --headless` with a virtual monitor and its XWayland) on
+private buses can run the bar as an X11 client next to a native Wayland window. The RemoteDesktop
+interface of Mutter moves the pointer and presses keys. On 2026-12-21 with GNOME Shell 50.1, the
+idle time of Mutter went to 0 at each motion and each key. With no leave event in GDK (a test
+library removes them), the activity guard hid the tooltip 160 to 170 ms after the pointer went to
+the Wayland window. A pointer that rested in the bar for 10 s kept its tooltip. A press of Shift
+while the pointer rested in the bar hid the tooltip in 0.1 to 0.2 s, and the next motion showed it
+again. The largest delay from an input to its pointer event in the bar was 16 ms.
+
+A build with the sanitizers (`linux-sanitize-probe` of the first section) can run these checks with
+`LSAN_OPTIONS=suppressions=$PWD/tests/linux/lsan.supp`. On 2026-12-21 with GTK 3.24.52, these runs
+gave no UBSan report, and LeakSanitizer found leaks only in memory that GDK allocates and Loadbar
+never holds:
+
+- Each run where XSETTINGS changes the window scale (steps 6 and 11): 24 bytes for each list
+  element of `gdk_screen_get_toplevel_windows` (for example 96 bytes in 4 elements), which GDK
+  calls when XSETTINGS changes the window scale and does not free
+  (`_gdk_x11_screen_set_window_scale` in `gdk/x11/gdkscreen-x11.c`).
+- Step 5 (a destroy of the window by another client): 64 bytes in 2 regions that
+  `gtk_widget_queue_draw` copied in GDK (`cairo_region_copy`) for the window that the X server had
+  destroyed, before GTK handled the destroy.
+- Step 14, when the reader of AT-SPI reads the Settings window: the caches of Pango and
+  fontconfig that GTK makes for the accessible objects of the window (about 300 KB in 7,521
+  allocations; more after a change of the text size). The stacks go from a size request of GTK
+  through Pango to fontconfig (`FcFontSetList`, `FcFontSetMatch`). A GTK program with no Loadbar
+  code and the same widget types gives the same leak with the same reader. With
+  `NO_AT_BRIDGE=1`, or with the bridge but no reader, the same steps give no leak report.
+- Step 16, when the program ends while its menu is open (seen on 2026-12-22): font caches of Pango
+  and fontconfig that GTK makes for the menu (about 260 KB in 6,111 allocations). A GTK program
+  with no Loadbar code that ends with an open menu gives the same number of allocations.
+
+LeakSanitizer then gives exit code 1. The suppression file has no entry for them, so a leak of
+Loadbar on the same path stays visible. The other runs gave no leak report.
+
 ## Whole-codebase review follow-up (1.4.0)
 
 The corrected tree includes deterministic coverage for session-registration retries
@@ -1117,7 +1844,7 @@ separately before treating any reading as accurate.
 
 | Procedure | Expected observation |
 | --- | --- |
-| Toggle CPU squares, hover info and click action; Cancel, Apply, restart | Defaults off/on/on; draft and persistence work; squares retain P/E sizes; disabled hover has no overlays/bar tooltip; disabled click does nothing; tray/Settings/Exit remain usable |
+| Toggle CPU squares, hover info and click action, then Cancel, Apply and restart | Defaults on/on/on. Saved rectangle mode persists. Hover overlays and tooltips toggle independently. Disabling click leaves the menu and tray usable. |
 | Left/right edges at 40/60/120 DIPs | Every thread remains visible; icons below graphics; all meters fill upward; non-CPU widgets share remaining height |
 | Dedicated memory absent, shared available; both fail after a valid observation | Shared label/capacity used; dual failure retains last observation with original age; never-observed memory uses two-engine layout |
 | Maximize/Snap on three displays with taskbar/another AppBar | Only the selected monitor reserves the negotiated strip; no drift/overlap |

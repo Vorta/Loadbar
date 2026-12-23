@@ -1,12 +1,14 @@
 # Contributing to Loadbar
 
-Thanks for helping improve Loadbar. This is a native Windows project with no third-party
-runtime dependencies. Read [AGENTS.md](AGENTS.md) for the project contract and
+Loadbar builds natively on Windows and Linux. The standalone Windows executable uses system
+APIs and installed drivers. Linux uses GTK 3, Cairo and Pango. See [docs/toolchain.md](docs/toolchain.md) and
+[docs/testing.md](docs/testing.md). Read [AGENTS.md](AGENTS.md) for the project contract and
 [docs/architecture.md](docs/architecture.md) for component boundaries.
 
 ## Report a problem
 
-Search existing issues before opening one. Include the Loadbar version, Windows build,
+Search existing issues before opening one. Include the Loadbar version, Windows build or
+Linux distribution and desktop session (X11 or Wayland),
 monitor orientation and DPI, the selected edge/thickness, steps to reproduce, expected
 behavior and actual behavior. A cropped screenshot can help. Remove serial numbers,
 network identifiers, unrelated windows and other private information.
@@ -22,7 +24,8 @@ settings merely to collect a bug report.
 2. Use the pinned tools and build/test commands in [README.md](README.md).
 3. Add regression coverage for fixes. Keep normal tests independent of real hardware and
    desktop changes; interactive checks are opt-in and recorded separately.
-4. Run formatting, clang-tidy and MSVC analysis. Use Release for validation and ASan when
+4. Test shared changes on both hosts. Run formatting, clang-tidy and MSVC analysis on
+   Windows. Use Release for validation and ASan when
    changing memory/resource ownership. Never weaken diagnostics to pass a check.
 5. Describe the user-visible change, relevant tests and remaining verification limits in
    the pull request. Update the appropriate docs when behavior or procedures change.

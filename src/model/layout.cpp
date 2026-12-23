@@ -23,6 +23,7 @@ struct Core {
     unsigned key{};
     std::size_t processor{};
     std::optional<unsigned> efficiency;
+    bool low_power{};
 };
 struct GridCell {
     CoreBox core;
@@ -45,7 +46,8 @@ CpuTopology order_cpu(std::span<const Processor> processors) {
     bool complete = !processors.empty();
     unsigned low = std::numeric_limits<unsigned>::max(), high{};
     for (std::size_t i = 0; i < processors.size(); ++i) {
-        const auto &c = cores.emplace_back(processors[i].core, i, processors[i].efficiency_class);
+        const auto &c = cores.emplace_back(processors[i].core, i, processors[i].efficiency_class,
+                                           processors[i].low_power);
         if (c.efficiency) {
             low = std::min(low, *c.efficiency);
             high = std::max(high, *c.efficiency);
@@ -57,6 +59,10 @@ CpuTopology order_cpu(std::span<const Processor> processors) {
     std::ranges::sort(cores, [&](const Core &a, const Core &b) {
         if (hybrid && a.efficiency != b.efficiency) {
             return a.efficiency > b.efficiency;
+        }
+        // In a class of a hybrid CPU, the low-power processors come last.
+        if (hybrid && a.low_power != b.low_power) {
+            return b.low_power;
         }
         return a.key != b.key ? a.key < b.key
                               : processors[a.processor].id < processors[b.processor].id;
@@ -116,21 +122,26 @@ CpuGrid cpu_grid(const CpuTopology &topology, float width, bool squares, bool ma
     for (const auto &[group, count] : std::views::enumerate(topology.class_sizes)) {
         const int cols = group == 0 ? columns : columns * 2;
         const float height = group == 0 ? 14.0F : 6.0F;
+        const int rows = (count + cols - 1) / cols;
         if (materialize) {
+            // The low-power processors are the last ones of the class (order_cpu). They take
+            // the last cells of the rows of the class, so the free cells are between the two
+            // parts. The rows of the class stay the same.
+            const int free_cells = rows * cols - count;
             for (int i = 0; i < count; ++i) {
                 const auto &core = cores[logical++];
                 const auto &processor = processors[core.processor];
-                const int row = i / cols;
+                const int cell = core.low_power ? i + free_cells : i;
+                const int row = cell / cols;
                 result.cells.push_back({{{0, y + static_cast<float>(row) * (height + 2), 0, height},
                                          core.key,
                                          processor.mapped,
                                          processor.id,
                                          core.processor},
-                                        i % cols,
+                                        cell % cols,
                                         cols});
             }
         }
-        const int rows = (count + cols - 1) / cols;
         y += static_cast<float>(rows) * (height + 2);
     }
     result.band = std::max(22.0F, y - 2);
@@ -835,12 +846,14 @@ void snap_layout(Layout &layout, float dpi) {
     snap(layout.divider);
 }
 std::wstring metric_tooltip(const Layout &l, float x, float y, const Snapshot &s,
-                            const Settings &settings, Clock::time_point now) {
+                            const Settings &settings, Clock::time_point now, CpuSource source) {
     for (const auto &core : l.cores) {
         if (!contains(core.label, x, y)) {
             continue;
         }
-        auto result = core_label(core) + L" — % Processor Time";
+        auto result = core_label(core);
+        result += source == CpuSource::proc_stat ? L" — CPU busy time (/proc/stat)"
+                                                 : L" — % Processor Time";
         const auto index = core.processor;
         if (index >= s.processors.size()) {
             continue;
@@ -912,18 +925,6 @@ std::wstring metric_tooltip(const Layout &l, float x, float y, const Snapshot &s
         }
         return result;
     }
-    std::wstring disks;
-    for (const auto &d : s.disks) {
-        if (disk_visible(d.id, settings)) {
-            disks += d.label + L"\n";
-        }
-    }
-    if (settings.gpu_visible) {
-        disks += s.gpu_label + L"\n";
-    }
-    if (settings.network_visible) {
-        disks += s.network_label + L"\n";
-    }
-    return disks + L"Right-click for Settings and Exit";
+    return L"Right-click for Settings and Exit";
 }
 } // namespace loadbar

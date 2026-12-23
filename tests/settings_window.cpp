@@ -78,7 +78,7 @@ void drive_settings_tests() {
               "Only the temperature switch changes collection among these preferences");
     }
     const auto legacy = decode_settings(L"Loadbar 9 0 40 1000 \"\" \"gpu\" \"nic\" 0 1 1 0 0");
-    check(legacy && !legacy->cpu_squares && legacy->show_hover_info &&
+    check(legacy && legacy->cpu_squares && legacy->show_hover_info &&
               legacy->open_task_manager_on_click && legacy->show_tooltips &&
               legacy->show_temperatures && legacy->always_show_readout,
           "Existing settings receive backward-compatible interaction defaults");
@@ -90,8 +90,9 @@ void drive_settings_tests() {
     for (const bool hover : {false, true}) {
         const auto migrated =
             decode_settings(std::wstring(prefix10) + (hover ? L"0 1 1" : L"0 0 1"));
-        check(migrated && migrated->show_tooltips == hover && migrated->show_hover_info == hover,
-              "Schema ten preserves the previously combined hover/tooltip choice");
+        check(migrated && !migrated->cpu_squares && migrated->show_tooltips == hover &&
+                  migrated->show_hover_info == hover,
+              "Schema ten preserves explicit rectangles and the combined hover/tooltip choice");
     }
     const auto prefix11 = L"Loadbar 11 0 40 1000 \"\" \"\" \"\" 0 1 1 0 0 0 1 1 ";
     for (const auto *tail : {L"", L"2", L"-1", L"true", L"0 extra"}) {
@@ -710,6 +711,8 @@ struct SettingsWindowTests {
                                  kTaskManagerClick}) {
                 const auto box = GetDlgItem(app.settings_content_, id);
                 check(box != nullptr, "Preference checkbox exists");
+                const auto initial = SendMessageW(box, BM_GETCHECK, 0, 0);
+                check(initial == BST_CHECKED, "Settings populates the checked defaults");
                 for (const auto state : {BST_UNCHECKED, BST_CHECKED}) {
                     SendMessageW(box, BM_SETCHECK, state, 0);
                     check_checkbox_background(box);
@@ -719,15 +722,12 @@ struct SettingsWindowTests {
                     SendMessageW(box, WM_THEMECHANGED, 0, 0);
                     check_checkbox_background(box);
                 }
-                SendMessageW(box, BM_SETCHECK, id == kCpuSquares ? BST_UNCHECKED : BST_CHECKED, 0);
-                const auto initial = SendMessageW(box, BM_GETCHECK, 0, 0);
-                check(initial == (id == kCpuSquares ? BST_UNCHECKED : BST_CHECKED),
-                      "Preference defaults preserve existing behavior");
+                SendMessageW(box, BM_SETCHECK, initial, 0);
                 SendMessageW(box, BM_CLICK, 0, 0);
                 check(app.settings_dirty_ && enabled(kApplySettings) && enabled(kCancelSettings),
                       "Each checkbox participates in the settings draft");
                 const auto draft = settings_from_draft(app.settings_draft());
-                check(draft && (id != kCpuSquares || draft->cpu_squares) &&
+                check(draft && (id != kCpuSquares || !draft->cpu_squares) &&
                           (id != kTemperatures || !draft->show_temperatures) &&
                           (id != kAlwaysReadout || !draft->always_show_readout) &&
                           (id != kHoverInfo || !draft->show_hover_info) &&

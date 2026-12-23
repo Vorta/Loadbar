@@ -20,7 +20,14 @@ installation. The OFL applies to the font; Loadbar's code remains MIT-licensed.
 The two user-supplied temperature design references are preserved under `docs/media/`.
 They are documentation assets, not application resources or runtime dependencies.
 
-## Optional installed GPU-driver APIs
+## Linux desktop libraries
+
+Linux links to distribution builds of GTK 3, GDK X11, Xlib, GLib/GIO, Cairo, Pango and
+fontconfig. See [tested versions](toolchain.md#linux). The archive ships the application,
+the MIT license and Geist Mono with its OFL notice. The renderer loads the font privately
+from the install tree. No system libraries or Windows vendor bindings are bundled.
+
+## Optional installed GPU-driver APIs on Windows
 
 The temperature fallbacks need vendor ABI declarations; no vendor library is linked or
 distributed. `LoadLibraryExW` searches System32 only for `nvapi64.dll`, `amdadlx64.dll`, or

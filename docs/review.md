@@ -1,5 +1,25 @@
 # Review record
 
+## v1.5.0 Linux port and Windows compatibility
+
+Reviewed [PR #1](https://github.com/Vorta/Loadbar/pull/1) against v1.4.0. The PR leaves
+Windows AppBar, providers, monitor matching and registry storage intact. Windows sets no
+low-power CPU marks. The only intended Windows UI changes are the square default and
+shorter gap tooltip. A saved rectangle preference still wins.
+
+- The checkbox test set the state it was about to assert. It now inspects the populated
+  control first. The rendering suite checks each default square's identity on all edges
+  and switches to rectangles and back. The layout uses the sorted low-power flag directly,
+  avoiding a second scan of every hybrid class.
+- Linux CPU tooltips named a Windows counter. Both initial and refreshed text now name
+  `/proc/stat`. Linux errors no longer suggest changing disabled GPU or monitor controls.
+- The configure presets filtered hosts inconsistently, and build and test presets exposed
+  both hosts. Each list now exposes only runnable native configurations. A long Windows
+  PATH no longer prevents the pinned developer environment from starting.
+- Linux installation now includes the MIT notice alongside the existing OFL notice.
+  Windows still ships as one executable. See [test results](testing.md) and
+  [package checks](packaging.md) for coverage and outstanding manual verification.
+
 ## v1.4.0 whole-codebase review
 
 The initial read-only review used four independent scopes. The existing Release CTest

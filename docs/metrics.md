@@ -77,6 +77,8 @@ malformed/truncated/empty topology buffers are errors, not evidence of zero proc
 
 Presentation additionally groups cores using the topology API's EfficiencyClass. The highest
 class is the performance group; lower classes retain their class identities in details.
+The Windows telemetry sets no low-power mark (`Processor::low_power`), so the order and the rows
+of the Windows tiles do not change.
 Each logical processor has its own solid tile, colored by its own displayed utilization.
 Each thread uses its retained observation or initial warm-up zero independently; a never-valid
 unavailable/error thread affects only its own tile. Tooltips identify the physical core and
@@ -430,3 +432,276 @@ only before the first valid memory observation. Disk and network directions rema
 and use current rates, not peaks. The new compact byte suffixes are binary B/K/M/G/T/P/E;
 rate suffixes imply /s. Explicit units, raw statuses, scopes and original ages remain in
 Settings and tooltips. No readout value feeds back into telemetry or scaling.
+
+## Linux sources
+
+The Linux build reads procfs and sysfs on its worker (`src/telemetry/linux`). It uses the model
+rules above: identity, units, statuses, `Rate`, staleness, peaks and continuity. In a sample, a
+missing file or device gives unavailable. For the CPU, RAM, disk and network reads, these are the
+error codes ENOENT and ENODEV. For a temperature source (its reads and the sensor search of a
+scan), they are ENOENT, ENODEV and ENXIO. When a sample finds the wanted interface, only ENOENT
+means missing, and a missing `/proc/net/route` gives an error. Malformed text and other read
+failures give an error, but a failed check of a binding can give unavailable (below). Neither
+gives a value. A failed scan of a family gives an error in the catalog detail (`Catalog::detail`),
+and the last complete devices of that family stay. After a failed disk or network scan, the rates
+of each shown disk or the shown network gauges give that error. After a failed disk scan, the
+temperature of a shown disk is unavailable with "Drive temperature interface unavailable". After a
+failed CPU scan, the CPU values go on with the last complete topology. Reads are bounded: 1 MiB
+for a procfs file, one page for a sysfs attribute, 4,096 entries for `/sys/block` and
+`/sys/class/net`, and 1,024 for an hwmon folder and for the `device` folder of a disk. Each number
+in a kernel file has the range of its kernel type or of its storage in this code, for example
+`ifindex` 1 to 2147483647 (`int`), the link `type` 0 to 65535 (`unsigned short`), and a device
+number with a 12-bit major and a 20-bit minor. A value outside its range is malformed text.
+
+A device that a sample cannot confirm (a disk, the bound interface or a temperature source) loses
+its binding: its baselines and its last reading go, it gives no value until the next complete scan
+of its family binds it again, and the sample asks for a scan. One function of each family does
+this, and no other code of a sample changes a binding.
+
+A change of settings restarts the measurement (a resume is a change of settings too). The
+baselines and the temperature readings go, and a device scan comes before the next sample. Thus
+no value mixes the old and the new settings, for example the old interval, interface or hidden
+disks. Each rate is warming up for one interval; RAM needs no baseline. The temperature cadence
+stays: a sensor reads no sooner than one temperature interval (at least one second) after its
+last read. Until then it is warming up, which can be several samples at a short interval.
+
+Discovery runs at startup, every 30 seconds and after each change of settings. These events
+ask for an earlier scan, at most one in 2 seconds: a change of the names in `/proc/diskstats` (a
+disk that appears or goes away); a device that a sample cannot confirm (see above); a wanted
+interface that differs from the binding, also when none is bound, or a read that fails while a
+sample finds it (see below); a CPU in `/proc/stat` that is not in the topology. The worker makes
+a scan only when a sample begins. Thus a periodic scan comes with the first sample that begins 30
+seconds or more after the last scan, and the time between two scans can be longer than 30
+seconds. The names in `/proc/diskstats` are read just before each scan, so a change of the names
+during a scan asks for another scan. If that read fails, the first sample that reads and parses
+the file asks for a scan. A sample finds a disk that appears by a new name in `/proc/diskstats`.
+After a failed disk scan, the samples do not read the file until the next scan. Two cases give no
+new name: a disk that was empty (size 0) at the last scan gets a size with no partition, for
+example a card reader that gets a medium, because an empty disk has its record in that file too;
+and a disk that goes away and comes back under the same name during a scan. Such a disk appears
+at the latest at the next periodic scan (a limit of the first build).
+
+Each sample also finds the interface that the settings want, by the rule of the scan (see "Automatic
+interface"). It does this while the network gauges are shown and the last network scan did not fail
+(for the automatic choice, also its route read). If that interface differs from the current
+binding, or a read fails, the sample asks for an earlier scan and shows no rate of the old binding:
+an error with the reason of the failed read, else the reason below (unavailable). The binding and
+its baselines go, so no rate comes until a scan binds an interface again, and the first rate after
+that scan is warming up. If the settings want no interface that is present and none is bound, the
+sample asks for no scan and shows the same reason. The reason is
+"Select an available, unambiguous device in Settings" when the last scan selected no interface,
+else "Network interface changed since the last device scan". For the automatic choice, a sample
+reads `/proc/net/route` and, of each interface with an IPv4 default route, `type`, `ifindex`,
+`operstate` and the `device` link. For a selected interface, it reads these files of that
+interface only.
+
+- **CPU.** The per-CPU lines of `/proc/stat`. Busy time is user, nice, system, irq, softirq and
+  steal; total time adds idle and iowait. Guest time is already in user and nice. The kernel
+  counts in `USER_HZ` ticks (100 each second here), so a one-second value has steps of 1%. Each
+  per-CPU line has at least the ten fields of Linux 2.6.33, and each field is a number. If one of
+  the eight counters goes back (iowait can), the CPU starts a new baseline, also when the sums
+  grow. An offline CPU is unavailable; a CPU that is not in the topology asks for a scan and is
+  unmapped until a complete scan. A scan that removes a CPU from the topology also removes its
+  baseline, so the CPU primes again when it returns. A complete scan also removes a CPU that only
+  `/proc/stat` showed; a failed scan keeps it.
+- **Topology.** `/sys/devices/system/cpu/online` and `cpuN/topology/core_cpus_list`. CPU n has
+  the identity group n / 64, number n % 64. Cores are numbered in the order of their first CPU.
+  The list of each online CPU must contain that CPU, and the lists of two online CPUs must be
+  equal or have no CPU in common, also no offline CPU. Other lists and an empty `online` list
+  fail the topology scan, and the last complete topology stays.
+  The hybrid PMU lists give the class: `/sys/devices/cpu_core/cpus` is class 1 (P), and
+  `/sys/devices/cpu_atom/cpus` and `/sys/devices/cpu_lowpower/cpus` are class 0 (E). The CPUs of
+  `cpu_lowpower` also get the low-power mark (`Processor::low_power`). Linux 6.13 and later put
+  the low-power E-cores of Arrow Lake-H in the `cpu_lowpower` list. The low-power E-cores of
+  Meteor Lake are in the `cpu_atom` list, but they have no cache of level 3
+  (`cpuN/cache/index*/level`), which the other E-cores share with the P-cores. So when some online
+  `cpu_atom` CPUs have a cache of level 3 and some have none, the CPUs with none get the mark, and
+  their class does not change. When the cache data of an online `cpu_atom` CPU is not complete (no
+  `cache` folder, no `index*` entry, or a `level` that cannot be read or is not a number), no mark
+  changes, and this is no error. Cache data that differs between the CPUs of one core counts as
+  data that is not complete. The bar shows two groups: large tiles for class 1, then small tiles
+  for class 0. In the rows of the small tiles, the E tiles start at the start of the row and the
+  low-power tiles end at the end of the last row, with the free cells between them. With no free
+  cell, the low-power tiles follow the E tiles. The mark adds no row, so the bar is as thick as
+  with no mark. The P and E summaries count the low-power E-cores as E, and the tooltip shows the
+  class number. Without the lists, no CPU has a class or a mark, and the CPU shows as uniform. A
+  list that cannot be read, a malformed list, a CPU in two lists, and two classes or two marks in
+  one core fail the topology scan, and the last complete topology stays.
+- **RAM.** `MemTotal` and `MemAvailable` of `/proc/meminfo`. Used memory is total minus
+  available, as in `free`.
+- **Disks.** The devices in `/sys/block` whose name is in a shown class (table below), that are
+  not `hidden` and that are not empty (size 0). A `hidden` device is an NVMe multipath path or a
+  namespace that the driver cannot use. A `hidden` file other than 0 or 1 fails the disk scan.
+  Partitions are not in `/sys/block`. More than 1,024 disks fail the disk scan, because the
+  shared layout shows no disk for more; the last complete disks stay. The label is the name and
+  `device/model`. A missing model file, or a model of only spaces and tabs, gives
+  "Storage device". Another read failure, also a model over one page, fails the disk scan.
+- **Disk identity.** The identity is `wwid:` and the WWID, else `path:` and the resolved sysfs
+  path. NVMe writes the WWID in the folder of the block device, SCSI in `device/wwid`. A missing
+  file means no WWID. ENXIO or EINVAL from `device/wwid` means no WWID too: the kernel gives them
+  for a SCSI device without VPD page 0x83, for example most USB disks. Other read failures, an
+  empty WWID and a WWID over one page fail the disk scan, so a read failure cannot give a disk
+  another identity. A WWID or a resolved path that is not valid UTF-8 fails the disk scan too,
+  because two such values could give one identity. So does an identity that the model cannot
+  keep: one with a C0 control character or with more than 1,024 characters. If two disks report
+  the same WWID, both use their paths. A disk that was known by that WWID changes its identity at
+  that scan, or at the next complete scan when that scan fails, so its hidden state, session
+  peaks and continuity start again. The process keeps such a WWID, so a disk does not change its
+  identity again when the other disk goes away. A scan records the WWID when it reads the second
+  disk, also when a later disk fails that scan.
+- **Path identity (limit).** A path identity contains kernel names, for example the block name
+  and the SCSI host number of a USB disk. When a disk with a path identity is connected again, it
+  can get another path. Its hidden state, session peaks and continuity then start again.
+- **Disk rates.** Read and write rates are sectors of 512 bytes from `/proc/diskstats`. Each
+  record has 11, 15 or at least 17 counters (Linux 2.6.25, 4.18 and 5.5), and each counter is a
+  number. Active time is `io_ticks` (milliseconds with I/O in flight) over the elapsed time, as
+  `%util` of `iostat`. Above 110% it is an error, else it is limited to 100%. The kernel writes
+  each disk one time, so a file in which two records have one device number or one name is
+  malformed: each shown disk gets the read error for that sample, and its baselines, its binding
+  and its temperature stay. One exception: Linux before 6.1 gives no device number to a hidden
+  disk (an NVMe multipath path), so its record has the number 0:0. Records with 0:0 are not
+  compared by number, only by name. Linux 6.1 and later give a hidden disk its own number. No
+  shown disk has 0:0, because the kernel writes the `dev` file only for a major number other
+  than 0. A device name is one field with no space and no tab. The administrator can give an
+  `md` array or a `null_blk` device a name with a space or a tab. While that device exists, the
+  file is then malformed, or the record of that device has only the first word as its name (a
+  limit of the first build).
+- **Disk binding.** The binding of a disk is its identity, its name, its device number and its
+  `diskseq` (Linux 5.15 and later). The kernel gives a new `diskseq` to each new disk or medium,
+  also when the disk gets the old name and number. Each sample takes the `/proc/diskstats` record
+  with the device number of the disk, and that record must have the name of the disk. Then it
+  reads `diskseq` after the counters. No such record, another name, a different or malformed
+  `diskseq`, or a `diskseq` that cannot be read (also a missing file) rejects the disk: its
+  baselines go, the sensor binding of its controller goes, and the sample asks for a scan. A
+  rejected disk has no rates and no temperature until the next complete disk scan, which binds it
+  and its sensor again.
+  The other namespaces of that NVMe controller show no temperature until that scan either; they
+  show the reason of the rejected disk. The temperature pass reads `diskseq` again after the
+  sensor read, also after a failed read, so a disk that changed or went away before that read is
+  rejected too. The pass copies the readings into the snapshot after these checks, so each
+  namespace of the controller shows the rejection in the same sample. A complete scan in which the
+  binding of any disk differs from the last complete scan, also by a disk that appears or goes
+  away, restarts the rates of all disks for one interval (a limit of the first build), and so does
+  a failed disk scan. A complete scan that changes no binding, or only a label, keeps the
+  baselines.
+- **Kernels without `diskseq`.** The `diskseq` file is a property of the kernel. After one disk
+  gave a `diskseq` in this process, also in a scan that failed later, a disk without the file fails
+  the disk scan (the last complete disks stay), and a sample rejects it. Only when no disk gave a
+  `diskseq` (a kernel before Linux 5.15) are the name and the device number the only checks. A
+  disk that is replaced under the same name and number between two scans then gives its counters
+  to the old identity until the next scan.
+- **Network.** `statistics/rx_bytes` and `tx_bytes` in `/sys/class/net/<interface>`. Each sample
+  finds the wanted interface first (see "Each sample also finds the interface" above). Thus a
+  bound interface that went away before the sample gives "Network interface changed since the
+  last device scan". The counter read then checks that the entry of the bound name is a folder
+  (see "Interface list"). An entry that goes away between these two steps, or is not a folder
+  then, gives `Interface <name> is not present (errno 2: No such file or directory)`
+  (unavailable). Then the sample reads `ifindex` before and after the counters. Both values must
+  be equal, valid and the bound index. Else, also when the entry check or an `ifindex` read
+  fails, the binding and its baselines go and the sample asks for a scan, as above. When the index
+  is confirmed, a failed or malformed `operstate`, `rx_bytes` or `tx_bytes` of the counter read
+  gives an error (unavailable for a missing file or device); the baselines go, the binding stays,
+  and the counter reads wait 1, 2, 4, 8, 16 and then 30 seconds. An operational state other than
+  `up` or `unknown` is "Interface is disconnected". The state must be one of the names of the
+  kernel: `unknown`, `notpresent`, `down`, `lowerlayerdown`, `testing`, `dormant` or `up`. Other
+  text, also an empty text, is a read failure: it fails the network scan, and in a sample it gives
+  an error, not a disconnection.
+- **Interface list.** An entry of `/sys/class/net` that is not a folder after its link is
+  followed, for example the file `bonding_masters` of the bonding driver, is not an interface. It
+  is not listed, and a selected name of such an entry is not present. The loopback interface
+  (`type` 772) is not listed. An interface without a
+  `device` link is labelled "(virtual/tunnel)". A missing `type`, `ifindex` or `operstate` means
+  that the interface went away. A failed check of the entry, or another read failure of these
+  files or of the `device` link, fails the network scan, and so does a `type` or an `ifindex`
+  that is not a number in its range. An interface whose name is not valid UTF-8 or has a control
+  character (C0, DEL or C1) is not listed and is never the automatic choice, because the model
+  cannot keep that name as an identity.
+- **Automatic interface.** The automatic choice is the hardware interface that is up and has the
+  lowest-metric IPv4 default route in `/proc/net/route` (main table). Equal lowest metrics are
+  ambiguous, as on Windows. `/proc/net/route` shows only the first next hop of a multipath route.
+  Thus the automatic choice sees one interface for a multipath default route. It can take that
+  interface although the route has more, and it can take a route with a higher metric when that
+  interface is not up. For such a host, select the interface in the Settings window. IPv6 routes are
+  not used, because `/proc/net/ipv6_route` lists all routing tables and does not show the table.
+  Thus a host with only an IPv6 default route has no automatic choice; the user selects the
+  interface in the Settings window. The header and each record of `/proc/net/route` must have the 11
+  columns of the kernel with valid numbers, else the route read fails. The destination, the gateway
+  and the mask have exactly eight hexadecimal digits (`%08X`), and the flags have four (`%04X`), as
+  the kernel writes them. The metric is an unsigned 32-bit number. Linux before 6.14 writes it with
+  `%d`, so a metric above 2147483647 is negative; Linux 6.14 and later write it with `%u`. Both
+  forms are read as the unsigned value. If the bound automatic choice goes down, or another
+  interface becomes the choice, the sample that finds the change asks for a scan and shows no rate
+  of the old binding. Each sample finds the automatic choice one time, before its counter read. A
+  link that goes down between these two reads shows as disconnected ("Interface is disconnected") in
+  that sample, and the next sample asks for the scan (a limit of the first build). A selected
+  interface that goes down stays bound and shows as disconnected; route changes do not affect it.
+- **Temperature sources.** CPU: the hwmon `coretemp` inputs with the exact label "Package id " and a
+  decimal number, the hottest when there are several. NVMe disk: the hwmon `nvme` input with the
+  exact label "Composite" under the controller. A label that begins with the text of its source
+  ("Package id " or "Composite") and is not complete fails the sensor search, so a malformed label
+  cannot hide a hotter sensor. Other labels, for example "Core 0", are other channels. A channel
+  is `temp<N>_label` with a positive decimal N and no leading zero. The scan keeps the resolved
+  hwmon folder, so a later entry with the same `hwmonN` number is another folder. Each read checks
+  the driver name and the label again after the values, also when the power state stopped the
+  read. A difference or a failed read of these files rejects the source: it loses its reading,
+  shows unavailable with the reason ("Temperature sensor changed since the last device scan"),
+  gets no read until the next scan binds it again, also when the sensor is as before again, and
+  asks for a scan. RAM and GPU temperatures are not available.
+- **NVMe multipath (limit of the first Linux build).** The sensor search looks only in the
+  `device` folder of the namespace. With native NVMe multipath, the shown namespace is a head under
+  the NVMe subsystem (`nvme-subsys<N>`), and the hwmon entry belongs to each controller. Thus the
+  search finds no sensor. Such a namespace is listed and has rates, but its temperature is
+  unavailable with the reason "Drive temperature interface unavailable", the reason of a disk
+  without a sensor. This build does not find the controllers of a namespace head.
+- **Sensor search.** A missing entry, `name` file or label file means that it is not there. A
+  read failure of `/sys/class/hwmon`, of an entry, of its `name` file, of a label or of the
+  controller folder fails the search of that source, and so do more than 64 matching channels in
+  one entry. Thus a smaller sensor set, for example one package of two, is never used. The source
+  gives no value until a later scan finds all of its sensors.
+- **Temperature bindings.** A scan that finds no sensor for a source gives it no value at once,
+  with the reason of that scan, also when the scan before found no sensor either. A scan
+  that binds other sensors, or that binds a controller folder to another disk (another identity
+  or `diskseq`), removes the last reading: the source is warming up until its next read. The
+  cadence of the reads stays.
+- **Temperature reads.** Each source has at most one read for each interval (at least one
+  second), also across worker replacement. The NVMe namespaces of one controller share one
+  source, so its sensor has one read for each interval. Failures wait 2, 4, 8, 16 and then 30
+  seconds, and a source without a sensor waits 30 seconds. A new binding stops the wait.
+- **Drive power state.** An NVMe source reads the PCI runtime power state
+  (`device/power/runtime_status` of the controller) just before each read of a sensor file, with
+  no other file of the controller between them. Only `active` and `unsupported` (no runtime power
+  management) allow the read, because a read can wake a sleeping controller. `suspended`,
+  `suspending` and `resuming` give "Drive is sleeping; temperature query skipped" and a new try
+  after one interval. `error`, another text, a missing file and a read failure give no value and
+  the waits of a failure. The state can change between the check and the read; a program cannot
+  close this window.
+- **Device limits (limit of the first Linux build).** The Linux build reads no `temp*_max` and no
+  `temp*_crit`. Thus the temperature details have no device warning and no device critical value.
+- **GPU.** Not collected in the Linux build. The GPU gauges are unavailable, with a reason when
+  they are shown, also during and after a suspend.
+- **Display continuity.** The Linux worker gives each sample that it delivers to the shared
+  `DisplayContinuity`, at the same place as the Windows worker (see "Display continuity" above).
+  Thus a reading that is in the sample and has no new value keeps its last valid value on the bar
+  as a retained observation, and the details give its age. This holds for a rejected disk until
+  the next scan, for the selected network when no interface is bound, and for a temperature source
+  that is rejected or failed. A disk that a complete scan removes is not in the later samples, so
+  it has no place on the bar; `DisplayContinuity` keeps its observation for a disk that returns
+  with the same identity. In this section, "no rate", "no temperature" and "unavailable" describe
+  the raw sample, which says why there is no new value.
+
+The disk filter shows only whole disks of the disk drivers, by the kernel name in `/sys/block`.
+When it is not clear that a device is a whole disk, it is not shown.
+
+| Kernel name | Shown | Reason |
+| --- | --- | --- |
+| `sd<letters>` | yes | SCSI, SATA and USB disks |
+| `nvme<subsystem>n<namespace>` | yes | NVMe namespace |
+| `mmcblk<card>` | yes | The main area of an eMMC or SD card |
+| `vd<letters>`, `xvd<letters>` | yes | The disks of a virtio or Xen guest; Windows shows the disks of a virtual machine too |
+| `nvme<subsystem>c<controller>n<namespace>` | no | An NVMe multipath path of a shown namespace |
+| `mmcblk<card>boot<n>`, `mmcblk<card>gp<n>`, `mmcblk<card>rpmb` | no | eMMC hardware partitions of a shown card |
+| `sr*`, `fd*` | no | Optical and floppy drives |
+| `loop*`, `ram*`, `zram*`, `pmem*` | no | A file, RAM or persistent memory |
+| `dm-*`, `md*`, `zd*` | no | Stacked on other disks: device mapper, software RAID, ZFS volume |
+| `nbd*` | no | Network block device |
+| Partitions and other names | no | Not a whole disk of a disk driver |

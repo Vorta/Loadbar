@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model/snapshot.hpp"
+#include <cstdint>
 
 namespace loadbar {
 struct Box {
@@ -40,9 +41,11 @@ struct Layout {
 void snap_layout(Layout &layout, float dpi);
 [[nodiscard]] float glow_padding_dips(float content_scale, float dpi);
 [[nodiscard]] Box expanded_paint_bounds(Box bounds, float content_scale, float dpi);
+enum class CpuSource : std::uint8_t { processor_time, proc_stat };
 [[nodiscard]] std::wstring metric_tooltip(const Layout &layout, float x, float y,
                                           const Snapshot &snapshot, const Settings &settings,
-                                          Clock::time_point now);
+                                          Clock::time_point now,
+                                          CpuSource source = CpuSource::processor_time);
 // Geometry requires an actual edge, already resolved against the active monitor.
 // Filters explicit exclusions and maps disk blocks back to their snapshot indices.
 [[nodiscard]] Layout make_snapshot_layout(float width, float height, Edge edge,
