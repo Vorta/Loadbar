@@ -90,8 +90,9 @@ void drive_settings_tests() {
     for (const bool hover : {false, true}) {
         const auto migrated =
             decode_settings(std::wstring(prefix10) + (hover ? L"0 1 1" : L"0 0 1"));
-        check(migrated && migrated->show_tooltips == hover && migrated->show_hover_info == hover,
-              "Schema ten preserves the previously combined hover/tooltip choice");
+        check(migrated && !migrated->cpu_squares && migrated->show_tooltips == hover &&
+                  migrated->show_hover_info == hover,
+              "Schema ten preserves explicit rectangles and the combined hover/tooltip choice");
     }
     const auto prefix11 = L"Loadbar 11 0 40 1000 \"\" \"\" \"\" 0 1 1 0 0 0 1 1 ";
     for (const auto *tail : {L"", L"2", L"-1", L"true", L"0 extra"}) {
@@ -710,6 +711,8 @@ struct SettingsWindowTests {
                                  kTaskManagerClick}) {
                 const auto box = GetDlgItem(app.settings_content_, id);
                 check(box != nullptr, "Preference checkbox exists");
+                const auto initial = SendMessageW(box, BM_GETCHECK, 0, 0);
+                check(initial == BST_CHECKED, "Settings populates the checked defaults");
                 for (const auto state : {BST_UNCHECKED, BST_CHECKED}) {
                     SendMessageW(box, BM_SETCHECK, state, 0);
                     check_checkbox_background(box);
@@ -719,9 +722,7 @@ struct SettingsWindowTests {
                     SendMessageW(box, WM_THEMECHANGED, 0, 0);
                     check_checkbox_background(box);
                 }
-                SendMessageW(box, BM_SETCHECK, BST_CHECKED, 0);
-                const auto initial = SendMessageW(box, BM_GETCHECK, 0, 0);
-                check(initial == BST_CHECKED, "Preference defaults preserve existing behavior");
+                SendMessageW(box, BM_SETCHECK, initial, 0);
                 SendMessageW(box, BM_CLICK, 0, 0);
                 check(app.settings_dirty_ && enabled(kApplySettings) && enabled(kCancelSettings),
                       "Each checkbox participates in the settings draft");

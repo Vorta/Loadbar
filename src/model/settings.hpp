@@ -9,6 +9,7 @@
 namespace loadbar {
 inline constexpr double kMinimumThicknessDips = 40;
 inline constexpr double kMaximumThicknessDips = 640;
+inline constexpr bool kDefaultCpuSquares = true;
 
 // Sorted unique IDs give allocation-free empty state and nonthrowing moves. Mutate via
 // hide_disk/show_disk so equality and binary lookup remain independent of checkbox order.
@@ -43,7 +44,7 @@ struct Settings {
     std::wstring network_id;
     Alignment alignment{Alignment::start};
     bool gpu_visible{true}, network_visible{true};
-    bool cpu_squares{true};
+    bool cpu_squares{kDefaultCpuSquares};
     bool show_temperatures{true};
     bool always_show_readout{true};
     bool show_hover_info{true}, show_tooltips{true}, open_task_manager_on_click{true};

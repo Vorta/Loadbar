@@ -1,17 +1,17 @@
 # Toolchain
 
-The v1.4.0 toolchain was selected and tested on 2026-12-09 from the installed tools.
+The pinned Windows tools were checked again for v1.5.0 on 2026-12-23.
 
 | Component | Tested selection |
 | --- | --- |
-| IDE | Visual Studio Community 2026, installation version 18.13.12503.80 |
+| IDE | Visual Studio Community 2026, installation version 18.13.12514.329 |
 | MSVC tools | 14.52.37025, Hostx64/x64 |
 | Compiler reported by `cl /Bv` | 19.52.37032.0 for x64 |
-| Windows SDK | 10.0.28000.0; rc/mt product version 10.0.28000.2957 |
+| Windows SDK | 10.0.28000.0 with rc/mt product version 10.0.28000.3231 |
 | CMake / generator / builder | Visual Studio bundled 4.3.1-msvc1 / Ninja / 1.13.2 |
 | Actual C++ flag | `-std:c++23` (equivalent to MSVC's slash spelling) |
 | clang-format / clang-tidy | LLVM 23.1.7 |
-| Build/test host | Windows 11 Pro 26H2, build 26300.10248 |
+| Build/test host | Windows 11 26H2, build 26300.10253 |
 
 The presets use Ninja. The Visual Studio MSBuild generator and other detected SDKs remain
 unvalidated. The intended minimum Windows 11 x64 build is 22000. Native tests and a
@@ -23,7 +23,9 @@ read-only display lookup ran on 26300.10248. Interactive sign-in and AppBar test
 `VsDevCmd.bat -arch=x64 -host_arch=x64 -winsdk=10.0.28000.0 -vcvars_ver=14.52.37025`,
 and puts Visual Studio's bundled CMake and Ninja first on PATH. Configure checks these pins.
 Run `cmake --fresh --preset <preset>` once when moving an existing build directory from an
-older compiler. Ordinary builds use the installed pins.
+older compiler. The script runs VsDevCmd with a short process-local PATH to avoid cmd.exe's
+line limit, then restores the caller's additional paths after the selected tools. The standalone
+LLVM installation under Program Files supplies the pinned formatter and tidy.
 
 The pinned MSVC version accepts final C++23. The compile-and-link probe checks the language
 macro and library features used by Loadbar, including monadic `std::expected`, `std::to_underlying`,
@@ -47,8 +49,7 @@ LTO remains disabled pending compatibility/performance validation.
 ASan uses RelWithDebInfo with `/fsanitize=address` and `/Zi` across project objects. It avoids
 Debug `/RTC1`, incremental linking and `/ZI`. The configure probe links an executable in
 RelWithDebInfo and retries on a later configure after a failure. The matching Visual Studio
-C++ AddressSanitizer runtime and STL annotation libraries are missing from the tested 14.52
-installation. The sanitizer configuration remains pending.
+runtime was available for v1.5.0 and all four instrumented suites passed.
 [MSVC AddressSanitizer requirements](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-building?view=msvc-170).
 
 PowerShell 7 runs the helpers. LLVM is required for formatting and clang-tidy. Format-check
@@ -73,7 +74,7 @@ manifest-only and license-only rebuilds with Ninja. See CMake's
 [OBJECT_DEPENDS](https://cmake.org/cmake/help/latest/prop_sf/OBJECT_DEPENDS.html) for generator
 limitations. No MSBuild incremental-resource result is claimed.
 
-## Linux (in progress)
+## Linux
 
 The Linux build compiles `src/model`, the Linux telemetry library (`src/platform/linux`,
 `src/telemetry/linux`), the settings file and the single-instance lock (`src/platform/linux`),
@@ -121,9 +122,9 @@ tested:
 | `libgtk-3-dev` | 3.24.52-0ubuntu1 (GTK and GDK X11 3.24.52) |
 | `libx11-dev` | 2:1.8.13-1ubuntu0.1 (libX11 1.8.13) |
 
-`cmake --install` uses `GNUInstallDirs`. It copies `loadbar` to `bin/` and the font and
-`OFL.txt` to `share/loadbar/fonts/` of the prefix; it does not install the tests, the probe or the
-render tool. The program looks for the installed font in `share/loadbar/fonts/` of the parent
+`cmake --install` uses `GNUInstallDirs`. It copies `loadbar` to `bin/`, the MIT license to
+`share/doc/loadbar/` and the font and `OFL.txt` to `share/loadbar/fonts/`. Tests, the probe
+and render tool stay in the build tree. The program looks for the font in `share/loadbar/fonts/` of the parent
 folder of its own folder. The default folders `bin` and `share` give this relation, and so do, for
 example, `sbin` and `share`. Configure gives a warning when `CMAKE_INSTALL_BINDIR` and
 `CMAKE_INSTALL_DATADIR` do not give it; the installed program then uses the fallback font.
@@ -163,5 +164,6 @@ Windows command also for a file that is not in the Windows build. For this reaso
 `#if defined(__linux__)`. The Linux headers have no guard. Only such `.cpp` files include them,
 so clang-tidy does not read them. The Linux files must also pass the Windows clang-format check.
 On 2026-12-20, clang-format 22.1.2 with the repository `.clang-format` found no difference in
-the Linux files and in the existing files under `src/` and `tests/`. The format-check target
-with the pinned 23.1.7 was not run on Windows yet.
+the Linux files and in the existing files under `src/` and `tests/`. For v1.5.0, the Windows
+format-check target passed with 23.1.7. Native GCC builds and sanitizers cover Linux code
+that is excluded by the Windows preprocessor.

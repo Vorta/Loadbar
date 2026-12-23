@@ -94,6 +94,7 @@ if(NOT loadbar_font_root STREQUAL loadbar_data_root)
         "installed loadbar then uses the fallback font.")
 endif()
 install(TARGETS loadbar RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/loadbar")
 install(FILES resources/fonts/GeistMono.ttf resources/fonts/OFL.txt
     DESTINATION "${CMAKE_INSTALL_DATADIR}/loadbar/fonts")
 

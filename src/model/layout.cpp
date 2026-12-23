@@ -127,13 +127,11 @@ CpuGrid cpu_grid(const CpuTopology &topology, float width, bool squares, bool ma
             // The low-power processors are the last ones of the class (order_cpu). They take
             // the last cells of the rows of the class, so the free cells are between the two
             // parts. The rows of the class stay the same.
-            const auto first = cores.begin() + static_cast<std::ptrdiff_t>(logical);
-            const auto low_power = static_cast<int>(std::count_if(
-                first, first + count, [](const Core &core) { return core.low_power; }));
+            const int free_cells = rows * cols - count;
             for (int i = 0; i < count; ++i) {
                 const auto &core = cores[logical++];
                 const auto &processor = processors[core.processor];
-                const int cell = i < count - low_power ? i : rows * cols - (count - i);
+                const int cell = core.low_power ? i + free_cells : i;
                 const int row = cell / cols;
                 result.cells.push_back({{{0, y + static_cast<float>(row) * (height + 2), 0, height},
                                          core.key,
@@ -848,12 +846,14 @@ void snap_layout(Layout &layout, float dpi) {
     snap(layout.divider);
 }
 std::wstring metric_tooltip(const Layout &l, float x, float y, const Snapshot &s,
-                            const Settings &settings, Clock::time_point now) {
+                            const Settings &settings, Clock::time_point now, CpuSource source) {
     for (const auto &core : l.cores) {
         if (!contains(core.label, x, y)) {
             continue;
         }
-        auto result = core_label(core) + L" — % Processor Time";
+        auto result = core_label(core);
+        result += source == CpuSource::proc_stat ? L" — CPU busy time (/proc/stat)"
+                                                 : L" — % Processor Time";
         const auto index = core.processor;
         if (index >= s.processors.size()) {
             continue;

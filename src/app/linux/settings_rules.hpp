@@ -77,7 +77,7 @@ struct Recovery {
 [[nodiscard]] std::wstring status_notice(const Recovery &recovery, bool save_failed,
                                          const Settings &settings, const Catalog *catalog);
 
-// The titles and texts of the message windows of Windows.
+// Settings dialogs use the same titles as the Windows application.
 inline constexpr std::string_view kInvalidTitle = "Loadbar — invalid settings";
 inline constexpr std::string_view kPlacementTitle = "Loadbar — placement not applied";
 inline constexpr std::string_view kSaveTitle = "Loadbar — active settings could not be saved";

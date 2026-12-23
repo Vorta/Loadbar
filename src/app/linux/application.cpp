@@ -927,8 +927,9 @@ void Application::refresh_tooltip() {
     if (shown && spot && settings_.show_tooltips && placed_ && drawn_ == frame()) {
         // The text of the new frame at the position of the last pointer event. No query of GTK:
         // GTK reads the position of the pointer from the X server for each query.
-        const auto text = utf8(metric_tooltip(renderer_.layout(), spot->x, spot->y,
-                                              link_.snapshot(), settings_, Clock::now()));
+        const auto text =
+            utf8(metric_tooltip(renderer_.layout(), spot->x, spot->y, link_.snapshot(), settings_,
+                                Clock::now(), CpuSource::proc_stat));
         if (!text.empty()) {
             tooltip_frame_ = drawn_;
             GtkLabel *const label = GTK_LABEL(tip_.get());
@@ -1191,8 +1192,9 @@ gboolean Application::on_query_tooltip(GtkWidget *, gint, gint, gboolean keyboar
             return;
         }
         self.tooltip_frame_ = self.drawn_;
-        const auto text = metric_tooltip(self.renderer_.layout(), spot->x, spot->y,
-                                         self.link_.snapshot(), self.settings_, Clock::now());
+        const auto text =
+            metric_tooltip(self.renderer_.layout(), spot->x, spot->y, self.link_.snapshot(),
+                           self.settings_, Clock::now(), CpuSource::proc_stat);
         if (!text.empty()) {
             gtk_label_set_text(GTK_LABEL(self.tip_.get()), utf8(text).c_str());
             gtk_tooltip_set_custom(tooltip, self.tip_.get());

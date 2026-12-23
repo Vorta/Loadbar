@@ -1,12 +1,91 @@
 # Testing and verification
 
-## Linux model build (unreleased)
+## 1.5.0 cross-platform release checks
+
+On 2026-12-23 the Windows suites passed on Windows 11 build 26300.10253 and the Linux
+suites passed on Ubuntu 26.04.1 x86-64 in WSL 2. Times are CTest wall time in seconds.
+They do not measure application performance.
+
+| Build | Suites passed | Seconds |
+| --- | --- | ---: |
+| Windows Debug | 4/4 | 15.17 |
+| Windows Release during packaging | 4/4 | 8.06 |
+| Windows RelWithDebInfo | 4/4 | 6.64 |
+| Windows AddressSanitizer | 4/4 | 30.19 |
+| Linux Debug | 3/3 | 8.55 |
+| Linux Release | 3/3 | 6.19 |
+| Linux ASan and UBSan | 3/3 | 19.01 |
+
+The Windows runs exercised hidden native controls and offscreen Direct2D. New assertions
+read the initial checkbox state before changing it, preserve a saved schema 10 rectangle
+choice, and verify default square hit targets on all four edges. All 254 Release PNGs
+matched the pre-PR fixture hashes. The shared tests cover unmarked and low-power CPUs
+and empty-space tooltips. Linux checks also verify the procfs tooltip and instructions
+for enabled Settings controls. Host-specific preset lists were checked on both systems.
+
+```powershell
+. ./scripts/enter-dev-shell.ps1
+cmake --list-presets=all
+foreach ($preset in 'windows-x64-debug','windows-x64-release','windows-x64-relwithdebinfo','windows-x64-asan') {
+    cmake --preset $preset
+    cmake --build --preset $preset --parallel 8
+    ctest --preset $preset --output-on-failure --no-tests=error
+}
+cmake --build --preset windows-x64-debug --target format-check
+cmake --build --preset windows-x64-debug --target tidy
+cmake --build --preset windows-x64-debug --target analyze
+pwsh -NoProfile -File scripts/check-manifest-incremental.ps1 -Resource Manifest
+pwsh -NoProfile -File scripts/check-manifest-incremental.ps1 -Resource License
+pwsh -NoProfile -File scripts/check-package-rollback.ps1
+```
+
+LLVM 23.1.7 format-check passed for 142 files. Clang-tidy flagged the initial CPU source
+enum size. After switching to an explicit byte, the full tidy rerun and MSVC analysis passed.
+The incremental checks passed for the manifest and MIT notice, as did rollback. The
+developer shell initially failed with a long inherited PATH. To reproduce the regression
+check, run the following in a fresh PowerShell process. The developer shell must initialize,
+retain the extra path and find the pinned formatter.
+
+```powershell
+$env:Path += (';C:\LoadbarLongPathFixture' * 70)
+. ./scripts/enter-dev-shell.ps1
+if ($env:Path -notlike '*LoadbarLongPathFixture*') { throw 'Missing inherited tools' }
+cmake --version
+ninja --version
+clang-format --version
+cmake --build --preset windows-x64-debug --target format-check
+```
+
+In WSL, CMake, Ninja and development packages were downloaded with `apt-get download`
+and unpacked with `dpkg-deb -x` into a user directory. The environment and pkg-config
+prefixes pointed at that directory for compilation. No system packages were installed.
+The source inputs were compared with an archive of the reviewed Git tree.
+
+```sh
+cmake --list-presets=all
+for p in linux-x64-debug linux-x64-release; do
+    cmake --preset "$p" -DCMAKE_SKIP_RPATH=ON
+    cmake --build --preset "$p" -j 8
+    ctest --preset "$p" --output-on-failure --no-tests=error
+done
+cmake --preset linux-x64-debug -B out/build/linux-sanitize-probe -DCMAKE_SKIP_RPATH=ON "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+cmake --build out/build/linux-sanitize-probe -j 6
+LSAN_OPTIONS=suppressions=$PWD/tests/linux/lsan.supp ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
+```
+
+The only Linux suppression covers the previously isolated fontconfig `FcInit` leak.
+Neither desktop bar was launched for this release. The PR reports earlier GNOME preview
+use on one monitor. Interactive AppBar and GNOME behavior, physical sensors and counters,
+multiple displays, real suspend/resume, the controlled performance and lifetime runs, and
+clean-machine execution remain pending for the packages. See [packaging](packaging.md).
+
+## Linux model build
 
 On 2026-12-20, on Ubuntu 26.04.1 with GCC 15.2.0, CMake 4.2.3 and Ninja 1.13.2, both Linux presets
 configured, built warning-free and passed CTest. The `loadbar-model` test runs the platform-free
 placement, design, readout and model-optimization suites through `tests/model_main.cpp`. It also
 runs `tests/low_power_layout.cpp`, the tests of the low-power mark in the CPU grid. The Windows
-test program `loadbar_tests` also has that file, but no Windows build has run it yet. On
+test program `loadbar_tests` runs the same layout cases. On
 2026-12-21, with these tests, it took 0.11 s in Debug and 0.02 s in Release. A separate Debug
 build with
 `-fsanitize=address,undefined -fno-sanitize-recover=all` also passed.
@@ -22,15 +101,14 @@ cmake --build --preset linux-x64-release
 ctest --preset linux-x64-release
 cmake --preset linux-x64-debug -B out/build/linux-sanitize-probe "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 cmake --build out/build/linux-sanitize-probe
-ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
+LSAN_OPTIONS=suppressions=$PWD/tests/linux/lsan.supp ctest --test-dir out/build/linux-sanitize-probe --output-on-failure
 ```
 
 Model cases that live in the Windows runner and in mixed suites (`tests.cpp`, `regression.cpp`,
 `continuity.cpp`, `metrics_upgrade.cpp`, `settings_window.cpp`) do not run on Linux yet.
-The Linux window is checked by hand (see below). The Windows presets were not configured,
-built or tested after the build split; that check is pending on a Windows host.
+The Linux window is checked by hand (see below).
 
-### Linux telemetry (unreleased)
+### Linux telemetry
 
 CTest also runs `loadbar-linux-telemetry` (`tests/linux/`). The runner builds small fake `/proc`
 and `/sys` trees under `<build folder>/linux-fixtures` and removes them when all tests pass. With
@@ -112,7 +190,7 @@ within 1.5% of `sar`, RAM used equal to `free` (total minus available) in 7 of 8
 package and NVMe composite temperatures within one degree of hwmon read by hand. These checks
 show the sources and units, not a performance gate.
 
-### Linux renderer, settings file and lock (unreleased)
+### Linux renderer, settings file and lock
 
 CTest also runs `loadbar-linux-desktop` (`tests/linux/desktop_main.cpp`). It needs no display.
 The runner writes its files under `<build folder>/linux-desktop-fixtures` and removes them when
@@ -258,7 +336,7 @@ On 2026-12-21 both presets passed 3/3 with no warning (Debug: desktop 2.65 s). A
 In that build the render tool wrote the same PNG files as the Debug build. clang-format 22.1.2
 found no difference in the new Linux files.
 
-### Linux application (unreleased)
+### Linux application
 
 `loadbar-linux-desktop` also runs the tests of `src/app/linux` that need no display:
 
@@ -519,8 +597,8 @@ large tiles and 10 small tiles (also when 2 of them have the low-power mark).
     - **Cancel** gives the values of the settings back. Then **Apply** and **Enter** do nothing.
     - **Escape**, **Close** and a close request (`WM_DELETE_WINDOW`) hide the window with no change.
       The menu item then shows the values of the settings. **Enter** in a field applies the values.
-    - A thickness that is not a number, then **Apply**: a message window with the text of Windows,
-      and the file does not change.
+    - Enter a nonnumeric thickness and choose **Apply**. The validation dialog should mention
+      editable fields only. Check that the file does not change.
     - A settings folder of mode 500, then **Apply**: the bar gets the new values, a message window
       says that they could not be saved, the file does not change, and the status line shows.
     - At scale 3 on 1536 x 864 under a top panel of 111 device pixels, **Left** and **Apply**: a
@@ -1766,7 +1844,7 @@ separately before treating any reading as accurate.
 
 | Procedure | Expected observation |
 | --- | --- |
-| Toggle CPU squares, hover info and click action; Cancel, Apply, restart | Defaults on/on/on; draft and persistence work; squares retain P/E sizes; disabled hover has no overlays/bar tooltip; disabled click does nothing; tray/Settings/Exit remain usable |
+| Toggle CPU squares, hover info and click action, then Cancel, Apply and restart | Defaults on/on/on. Saved rectangle mode persists. Hover overlays and tooltips toggle independently. Disabling click leaves the menu and tray usable. |
 | Left/right edges at 40/60/120 DIPs | Every thread remains visible; icons below graphics; all meters fill upward; non-CPU widgets share remaining height |
 | Dedicated memory absent, shared available; both fail after a valid observation | Shared label/capacity used; dual failure retains last observation with original age; never-observed memory uses two-engine layout |
 | Maximize/Snap on three displays with taskbar/another AppBar | Only the selected monitor reserves the negotiated strip; no drift/overlap |

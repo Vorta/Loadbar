@@ -1683,7 +1683,8 @@ void readout_render_tests(IWICImagingFactory *wic, ID2D1Factory *factory,
             for (const auto dpi : {96.0F, 144.0F, 192.0F}) {
                 for (const bool contrast : {false, true}) {
                     Settings settings;
-                    settings.cpu_squares = true;
+                    require(settings.cpu_squares,
+                            "A new installation starts with square CPU tiles");
                     const float width = horizontal(edge) ? length : 60.0F;
                     const float height = horizontal(edge) ? 60.0F : length;
                     const auto pw = static_cast<UINT>(width * dpi / 96);
@@ -1711,6 +1712,24 @@ void readout_render_tests(IWICImagingFactory *wic, ID2D1Factory *factory,
                     };
                     const auto resting = render(snapshot, settings, false);
                     if (dpi == 96 && !contrast) {
+                        const auto layout =
+                            make_snapshot_layout(width, height, edge, snapshot, 1, settings);
+                        require(layout.fits && layout.cores.size() == snapshot.processors.size(),
+                                "Default layout shows all logical processors");
+                        for (const auto &core : layout.cores) {
+                            const auto &b = core.label;
+                            const auto tip = renderer.tooltip(b.x + b.width / 2, b.y + b.height / 2,
+                                                              snapshot, settings);
+                            require(std::abs(b.width - b.height) < 0.01F &&
+                                        tip.starts_with(core_label(core) + L" — % Processor Time"),
+                                    "Each default square hits its own Windows counter");
+                        }
+                        settings.cpu_squares = false;
+                        require(render(snapshot, settings, false) != resting,
+                                "Saved rectangle mode changes the hybrid grid");
+                        settings.cpu_squares = true;
+                        require(render(snapshot, settings, false) == resting,
+                                "Restoring squares restores the default rendering");
                         bool fail = true;
                         Renderer retry([&](Renderer::ResourceKind kind, unsigned index) {
                             return fail && kind == Renderer::ResourceKind::text && index == 1

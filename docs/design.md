@@ -1,14 +1,17 @@
 # Interface design
 
 Loadbar uses a graphics-first layout with an opaque background, outlined device icons,
-rounded meter tracks and static high-use glows. Embedded Geist Mono supplies bar text;
-native controls keep their Windows font. **Always show readout** is enabled by default in
+rounded meter tracks and static high-use glows. Both platforms use Geist Mono for the
+bar and native controls for Settings. Windows-specific rendering details below apply to
+Direct2D and DirectWrite. See [Linux rendering and interaction](architecture.md#linux-build)
+for the GTK implementation. **Always show readout** is enabled by default in
 1.3.0, including upgrades, and places a two-line numeric column after every graphic. With it
 disabled, **Show info on hover** controls the original inline overlays. That checkbox is
 disabled while readouts are on, without erasing its choice. Native tooltips and Settings
 provide complete readings. **Show tooltips** independently controls the native bar popup.
-Hover info and tooltips are enabled by default; Settings readings and the tray tooltip remain
-available. Popup byte quantities and rates use compact MB/GB and MB/s/GB/s with one decimal and explicitly binary units.
+Hover info and tooltips are enabled by default. Settings readings and the Windows tray
+tooltip remain available. Gaps between widgets show a short right-click hint. Popup byte
+quantities and rates use compact MB/GB and MB/s/GB/s with one decimal and explicitly binary units.
 
 ## Layout and scaling
 

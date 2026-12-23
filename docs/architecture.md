@@ -1,9 +1,8 @@
 # Architecture
 
-Loadbar is a native Win32 application with four static component libraries and one executable.
-A Linux build is in progress; it compiles `src/model`, the Linux telemetry, the Linux renderer,
-the settings file, the single-instance lock, the Linux application `loadbar` and their tests
-([toolchain](toolchain.md#linux-in-progress), [Linux build](#linux-build-in-progress)).
+Loadbar shares a C++23 model between its native Windows and [Linux](#linux-build) applications.
+The Windows build links static component libraries into one Win32 executable.
+The Linux build uses GTK 3 with X11 or XWayland. Each host has its own [toolchain](toolchain.md).
 
 | Directory | Responsibility |
 | --- | --- |
@@ -109,8 +108,9 @@ previous committed values. While the preferred display is absent, any legacy per
 conversion is temporary and uses the primary's geometry for that placement.
 Schema 11 adds an independent popup-tooltip
 flag, enabled for new installations and migrated from the old hover-info flag for schemas 1–10.
-Schema 10 added CPU-square, hover-info and Task Manager click flags, defaulting to true/true/true
-for schemas 1–9. These choices affect only UI behavior and do not restart collectors.
+Schema 10 added CPU-square, hover-info and Task Manager click flags. From 1.5.0, all three
+default to true when reading schemas 1–9. Schema 10 and newer retain explicit choices,
+including rectangles. These choices affect only UI behavior and do not restart collectors.
 Show info on hover controls inline numbers; Show tooltips controls the bar popup. Disabling
 tooltips pops and deactivates them with
 [TTM_ACTIVATE](https://learn.microsoft.com/en-us/windows/win32/controls/ttm-activate), and switching
@@ -173,7 +173,7 @@ Defaults, `resources/loadbar.ico`, manifest, version metadata and the MIT notice
 embedded. `resources/icon.svg` is editable artwork; it is not loaded at runtime. CMake tracks
 file-backed resource and manifest dependencies explicitly.
 
-## Linux build (in progress)
+## Linux build
 
 Linux with GNOME is the second platform. The Linux code is in the folders `linux` next to the
 Windows code. The names of the Linux libraries are in the namespace `loadbar::linux_os`. The Linux
@@ -182,8 +182,9 @@ platforms share `src/model`: snapshots, rates, statuses, settings, peaks, contin
 Three changes of the shared model came with the Linux build:
 
 - **Display CPU usage always as squares** is on by default (`settings.hpp`, `settings_form.hpp`).
-- The tooltip of a point on no gauge is only "Right-click for Settings and Exit"
-  (`metric_tooltip`).
+- Between widgets, `metric_tooltip` gives the menu hint. Windows can append recovery
+  information. CPU tile tooltips identify Linux busy time from `/proc/stat` or the Windows
+  `% Processor Time` counter.
 - A processor can have a low-power mark (`Processor::low_power`). On a hybrid CPU, the layout puts
   the marked processors at the end of the rows of their class
   ([layout](design.md#layout-and-scaling)).
@@ -501,18 +502,18 @@ a change, and Enter in a text field is **Apply**. The rules that need no display
 line (`status_notice`), the message texts, the readings rows (`update_details` of Windows), and
 **Apply** (`commit_settings`). **Apply** places the bar when a placement input changes (the edge,
 the thickness, the squares, the readout, a shown GPU or network, the number of disk widgets). When
-that placement fails, the old settings come back and are placed again, the message window of Windows
-gives the error, the draft stays, and the file is not written. Else the settings go into the file; a
-failed write gives its message and the status line. A change of the sampled values
+that placement fails, GTK reports the error, restores the old placement and keeps the draft.
+The file is written only after a successful change. A failed write is reported in a
+dialog and on the status line. A change of the sampled values
 (`collection_changed`) gives the worker a new configuration (`WorkerLink::reconfigure` and
 `configure`). The Linux worker then starts its measurement again, so the bar shows warming-up values
 for one or two samples; the Windows worker keeps its baselines. When **Apply** selects another
 network interface, `WorkerLink::select_network` removes the rates, the session peaks and the
 retained values of the old interface from the snapshot at once. Until the next delivery, the
 snapshot has the identity and the label of the new interface from the last catalog, and its rates
-are warming up. They are unavailable when the catalog has no such interface. The status line has the
-texts of Windows for a hidden bar, a stopped or restarting worker, a failed save and a network that
-is not available. **Retry monitoring** shows when the sampling stopped or the bar is hidden: it
+are warming up. They are unavailable when the catalog has no such interface. The status line
+reports placement, sampling, save and network errors. Recovery instructions only refer to
+available controls. **Retry monitoring** shows when sampling stops or the bar is hidden. It
 starts a new worker, places the bar again, or both. The message windows do not stop the main loop
 and are modal only for the Settings window (it has a window group of its own), and each message also
 goes to standard error.

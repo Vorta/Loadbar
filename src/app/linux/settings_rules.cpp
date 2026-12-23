@@ -80,8 +80,8 @@ bool set_drive_shown(HiddenDiskIds &hidden, const std::wstring &id, bool shown) 
 std::wstring status_notice(const Recovery &recovery, bool save_failed, const Settings &settings,
                            const Catalog *catalog) {
     if (recovery.desktop) {
-        return L"Desktop placement failed. Change monitor, edge or size and Apply, or Retry "
-               L"monitoring.";
+        return L"Desktop placement failed. Change the edge or thickness and choose Apply, "
+               L"or choose Retry monitoring.";
     }
     if (recovery.sampling) {
         return recovery.restarting ? L"Monitoring is restarting."
@@ -92,13 +92,13 @@ std::wstring status_notice(const Recovery &recovery, bool save_failed, const Set
     }
     if (catalog != nullptr && settings.network_visible &&
         find_device(catalog->networks, settings.network_id) == nullptr) {
-        return L"A GPU or network selection is unavailable. Choose a device in Settings.";
+        return L"Network selection unavailable. Choose an interface in Settings.";
     }
     return {};
 }
 
 std::string invalid_settings_text() {
-    return std::format("Choose a monitor, GPU, network, edge and alignment. Enter a whole-number "
+    return std::format("Choose a network, edge and alignment. Enter a whole-number "
                        "thickness from {:g}–{:g} DIPs and a whole-number sampling interval from "
                        "250–5000 ms.",
                        kMinimumThicknessDips, kMaximumThicknessDips);

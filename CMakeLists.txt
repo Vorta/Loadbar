@@ -8,7 +8,7 @@ if(CMAKE_HOST_WIN32)
     set(CMAKE_USER_MAKE_RULES_OVERRIDE_CXX "${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_standard.cmake")
     list(APPEND loadbar_languages RC)
 endif()
-project(Loadbar VERSION 1.4.0 LANGUAGES ${loadbar_languages})
+project(Loadbar VERSION 1.5.0 LANGUAGES ${loadbar_languages})
 configure_file(resources/loadbar_version.h.in generated/loadbar_version.h @ONLY)
 
 if(CMAKE_HOST_WIN32)

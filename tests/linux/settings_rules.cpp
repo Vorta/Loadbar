@@ -163,10 +163,9 @@ void status_tests() {
     const auto notice = [&](Recovery recovery, bool save_failed, const Catalog *devices) {
         return status_notice(recovery, save_failed, settings, devices);
     };
-    const std::wstring placement = L"Desktop placement failed. Change monitor, edge or size and "
-                                   L"Apply, or Retry monitoring.";
-    const std::wstring device =
-        L"A GPU or network selection is unavailable. Choose a device in Settings.";
+    const std::wstring placement = L"Desktop placement failed. Change the edge or thickness and "
+                                   L"choose Apply, or choose Retry monitoring.";
+    const std::wstring device = L"Network selection unavailable. Choose an interface in Settings.";
     const std::wstring unsaved =
         L"Settings could not be saved. Current values are active for this session.";
     require(notice({true, true, true}, true, &catalog) == placement,
@@ -190,10 +189,10 @@ void status_tests() {
             "The GPU gives no device text, because the Linux build has no GPU data");
 
     require(invalid_settings_text() ==
-                "Choose a monitor, GPU, network, edge and alignment. Enter a whole-number "
+                "Choose a network, edge and alignment. Enter a whole-number "
                 "thickness from 40–640 DIPs and a whole-number sampling interval from 250–5000 "
                 "ms.",
-            "The text for invalid settings is the text of Windows");
+            "The validation message only asks for editable Linux settings");
 }
 
 // A placement for commit_settings: it records the settings of each call and gives the next text

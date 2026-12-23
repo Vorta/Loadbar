@@ -433,7 +433,7 @@ and use current rates, not peaks. The new compact byte suffixes are binary B/K/M
 rate suffixes imply /s. Explicit units, raw statuses, scopes and original ages remain in
 Settings and tooltips. No readout value feeds back into telemetry or scaling.
 
-## Linux sources (unreleased)
+## Linux sources
 
 The Linux build reads procfs and sysfs on its worker (`src/telemetry/linux`). It uses the model
 rules above: identity, units, statuses, `Rate`, staleness, peaks and continuity. In a sample, a

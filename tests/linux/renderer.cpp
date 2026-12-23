@@ -564,11 +564,15 @@ void tooltip_tests() {
                                          1, item.settings);
     snap_layout(expected, 96);
     const auto text = [&](const Layout &layout, Box at) {
-        return metric_tooltip(layout, at.x, at.y, item.snapshot, item.settings, render_time());
+        return metric_tooltip(layout, at.x, at.y, item.snapshot, item.settings, render_time(),
+                              CpuSource::proc_stat);
     };
     std::vector<Box> gauges;
     for (const auto &core : expected.cores) {
         gauges.push_back(center_box(core.label));
+        const auto tip = text(renderer.layout(), gauges.back());
+        require(tip.contains(L"/proc/stat") && !tip.contains(L"% Processor Time"),
+                "Linux CPU tiles identify the sampled procfs counter");
     }
     for (const auto &block : expected.blocks) {
         gauges.push_back(center_box(block.icon));

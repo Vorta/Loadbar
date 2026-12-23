@@ -1,5 +1,68 @@
 # Packaging and release evidence
 
+## 1.5.0 Windows and Linux
+
+Run Windows packaging first. It replaces the version directory and creates the Windows
+checksums. Add the Linux archive and regenerate the combined checksums afterwards.
+
+```powershell
+pwsh -NoProfile -File scripts/package-release.ps1
+. ./scripts/enter-dev-shell.ps1
+dumpbin /dependents out/release/1.5.0/Loadbar.exe
+dumpbin /headers out/release/1.5.0/Loadbar.exe
+mt.exe '-inputresource:out/release/1.5.0/Loadbar.exe;#1' '-out:out/pr1-embedded.manifest'
+Get-FileHash out/build/windows-x64-release/Loadbar.exe,out/release/1.5.0/*
+```
+
+The script passed all four Release tests, verified the PE and compared the single ZIP
+entry with the tested executable. Version 1.5.0 reports Vorta, x64 GUI, CFG, ASLR, DEP,
+high-entropy VA, no delay imports and only Windows system imports. The manifest contains
+`asInvoker` and `PerMonitorV2`. The optional GPU vendor libraries still use System32.
+No GTK or Linux library is present in the Windows dependency list.
+
+On Linux use a fresh staging directory, the [tested Release build](testing.md) and a
+destination containing the Windows downloads. In WSL the destination was the Windows
+checkout's `out/release/1.5.0` directory.
+
+```sh
+set -eu
+dest=/mnt/d/Loadbar/out/release/1.5.0
+stage=$(mktemp -d)
+name=Loadbar-1.5.0-linux-x64
+cmake --install out/build/linux-x64-release --prefix "$stage/$name"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$stage" -czf "$dest/$name.tar.gz" "$name"
+tar -tvzf "$dest/$name.tar.gz"
+check=$(mktemp -d)
+tar xzf "$dest/$name.tar.gz" -C "$check"
+root="$check/$name"
+test -x "$root/bin/loadbar"
+cmp "$root/bin/loadbar" out/build/linux-x64-release/loadbar
+cmp "$root/share/doc/loadbar/LICENSE" LICENSE
+for f in GeistMono.ttf OFL.txt; do cmp "$root/share/loadbar/fonts/$f" resources/fonts/$f; done
+unset LD_LIBRARY_PATH LIBRARY_PATH
+ldd -r "$root/bin/loadbar"
+readelf -dW "$root/bin/loadbar"
+readelf -lW "$root/bin/loadbar"
+cd "$dest"
+sha256sum Loadbar.exe Loadbar-1.5.0-windows-x64.zip "$name.tar.gz" > SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+```
+
+Extraction preserved execute permission and all four files matched. The x86-64 ELF has
+PIE, immediate binding, GNU RELRO, a non-executable stack and no RPATH or RUNPATH.
+On Ubuntu 26.04.1 under WSL 2, all symbols and libraries resolved without the temporary
+toolchain. The following three downloads passed checksum verification.
+
+| Download | SHA-256 |
+| --- | --- |
+| Loadbar.exe | `75ab4c6392f00e9aa5eb92ca2c9767294237dd16518449245c82edc902431c67` |
+| Loadbar-1.5.0-windows-x64.zip | `7aaf576c853f7febb1d3db9db067c7992f4bc649c43bf24356bcea7eb6159277` |
+| Loadbar-1.5.0-linux-x64.tar.gz | `5fb435e35b614ddbaba19b7972d92dcea330d73264c7407956374ee2a886971d` |
+
+The owner authorized publication with the interactive, hardware, performance, soak and
+clean-machine checks disclosed as pending. The archive checks above do not establish
+runtime behavior on a fresh desktop.
+
 ## 1.4.0 reviewed candidate
 
 The whole-codebase review package was staged on 2026-12-09 by
